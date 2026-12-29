@@ -66,7 +66,10 @@ size_t ev_build_status(uint8_t *out, size_t out_cap, const ev_status_t *st);
  *                                   energy_range_unit == 0 (202.0 of 762.0 -> 20.2 of 76.2 kWh).
  *                                   Follows the drive; energy / max was within 1.3 points of a
  *                                   newly sent currentChargeLevel. State 4 = not available yet.
- *   range_total.currentRangeValue   km when currentRangeUnit == 1 (327 km while the car showed ~203 mi)
+ *   range_total.currentRangeValue   with currentRangeUnit == 1 miles on one US e-tron 55 (P2711: fell by
+ *                                   122 over 106 miles driven), km on another (P2873: 327 while the
+ *                                   car showed ~203 mi). max_range is miles on both, so range / SOC
+ *                                   against it tells which: 0.97..1.05 on the first, 1.61 on the second.
  *   speed_cons_1..10.value          Wh per 10 m, accepted 0.5..20 (1.72 -> 0.172 Wh/m); speed_cons_unit
  *                                   is NOT a unit (15 one day, 4 the next, same scale)
  *   grade_rise / grade_fall .value  Wh per 10 vertical m (90.26 -> 9.03 Wh/m)
@@ -92,6 +95,7 @@ int ev_live_parse(const char *text, ev_live_t *lv);
  * 1 soc+energy, 2 range, EV_APPLIED_PACK when soc and max_wh come from the car's own energy and
  * full energy (has_pack) and not from currentChargeLevel. Leaves fields alone that have no valid
  * live value. */
+#define EV_KM_PER_MILE 1.609344
 #define EV_APPLIED_PACK 16   /* 4 and 8 are evroute.c's consumption and charging contracts */
 int ev_live_apply(const ev_live_t *lv, ev_status_t *st);
 

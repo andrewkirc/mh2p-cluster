@@ -288,6 +288,31 @@ static void test_stale_charge_level(void) {
     }
 }
 
+/* currentRangeUnit 1 is miles on one US e-tron 55 and km on another */
+static void test_range_unit(void) {
+    char t[1200];
+    ev_live_t lv;
+    ev_status_t st = { 0, 69200, 86500, 80000, 300, 380, 0, "{}", "{}" };
+    static const char MAX[] = "max_range.currentRangeUnit=1\nmax_range.currentRangeValue=%d\nmax_range.state=%d\n%s";
+    static const struct { const char *e, *m; int range, max, state, km, full; } R[] = {
+        { "202.0", "762.0", 39, 155, 1, 63, 237 },   /* P2711, 26.5 %: 39 miles */
+        { "753.5", "769.0", 184, 188, 1, 296, 302 }, /* P2711, full: 184 miles */
+        { "58.0", "765.0", 13, 167, 1, 21, 276 },    /* P2711, 7.6 %: whole miles, still clear */
+        { "700.0", "769.0", 327, 223, 1, 327, 359 }, /* P2873: 327 km while the car showed ~203 mi */
+        { "202.0", "762.0", 39, 155, 4, 39, 147 },   /* no valid max_range: km, never too much */
+    };
+    for (size_t i = 0; i < sizeof R / sizeof *R; i++) {
+        char p[1024];
+        pack_text(p, sizeof p, 50, R[i].e, R[i].m, 1, 0, "20.0", R[i].range);
+        snprintf(t, sizeof t, MAX, R[i].max, R[i].state, p);
+        CHECK(ev_live_parse(t, &lv) == 1 && ev_live_apply(&lv, &st) == (3 | EV_APPLIED_PACK));
+        if (st.range_km != R[i].km || st.full_range_km != R[i].full)
+            fprintf(stderr, "case %d: range %u full %u\n", (int)i, st.range_km, st.full_range_km);
+        CHECK(st.range_km == R[i].km && st.full_range_km == R[i].full);
+        CHECK(st.low_range_warning == (R[i].km < 40));
+    }
+}
+
 static void test_status_ready(void) {
     CHECK(ev_status_ready(3, 5, 30, 0) == 1);
     CHECK(ev_status_ready(3 | 4 | 8, 30, 30, 0) == 1);
@@ -323,7 +348,7 @@ static void test_smooth_max(void) {
 }
 
 int main(void) {
-    test_live(); test_aux(); test_stale_charge_level(); test_smooth_max(); test_status_ready();
+    test_live(); test_aux(); test_stale_charge_level(); test_range_unit(); test_smooth_max(); test_status_ready();
     test_rewrite(); test_idempotent(); test_component_id_collision(); test_rejects(); test_status();
     if (fails) { fprintf(stderr, "%d check(s) failed\n", fails); return 1; }
     printf("evroute_core: all tests passed\n");

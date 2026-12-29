@@ -246,6 +246,12 @@ int ev_live_parse(const char *text, ev_live_t *lv) {
     if (kv_num(text, "range_total.currentRangeValue", &d) && kv_is(text, "range_total.currentRangeUnit", 1) &&
         kv_is(text, "range_total.state", 1) && d >= 0 && d < 2000) {
         lv->range_km = d; lv->has_range = 1;
+        /* Unit 1 is miles or km, depending on the car. max_range (full battery) is miles, so
+         * range / SOC is about 1 x or 1.61 x of it; 1.27 is halfway. Without it: km, the lower one. */
+        if (lv->has_pack && kv_num(text, "max_range.currentRangeValue", &s) &&
+            kv_is(text, "max_range.currentRangeUnit", 1) && kv_is(text, "max_range.state", 1) &&
+            s > 0 && s < 2000 && d * lv->pack_max_kwh / lv->pack_kwh < s * 1.27)
+            lv->range_km = d * EV_KM_PER_MILE;
     }
     /* speed_cons_unit is not a unit: it was 15 on 2026-12-06 and 4 on 2026-12-07 with values on the
      * same scale (probably the drive/efficiency mode). Accept by plausible range instead. */
