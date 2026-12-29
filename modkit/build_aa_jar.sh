@@ -82,6 +82,7 @@ SOURCES=(
     "$REPO/lsd/de/audi/app/phone/revo/favorite/presentation/FavoriteListHandler.java"
     "$REPO/lsd/de/audi/app/phone/revo/favorite/presentation/FavoritesAvailableChoiceHandler.java"
     "$REPO/lsd/$PKG/nav/EvDataFeed.java"
+    "$REPO/lsd/$PKG/nav/EvChargeRecorder.java"
     "$REPO/lsd/de/audi/tghu/combinavi/hmi/Activator.java"
     "$REPO/lsd/de/audi/tghu/combinavi/hmi/CarPlayMapMenu.java"
     "$REPO/lsd/de/eso/hmiservice/display/DisplayManagerMIB2High.java"
