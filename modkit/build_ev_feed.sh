@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 #
-# build_ev_feed.sh — rebuild only EvDataFeed and EvChargeRecorder (EV routing)
-# in the Audi (Android-Auto-only) JAR, without the unit's stock classes.
+# build_ev_feed.sh — rebuild only EvDataFeed and its helpers (EV routing: the
+# classes in SOURCES below) in the Audi (Android-Auto-only) JAR, without the
+# unit's stock classes.
 #
 # build_aa_jar.sh compiles everything and needs the stock classes, which are
-# not in this repository. These two classes only touch a handful of Audi, DSI
+# not in this repository. These classes only touch a handful of Audi, DSI
 # and OSGi types, so the small stand-ins in modkit/ev_feed_stubs are enough to
 # compile them. Checked 2026-12-28: EvDataFeed compiled this way was
 # byte-identical to the class shipped then. The stand-ins never go into the jar.
 #
 # The unit's class library (J9 Foundation 1.1) is not at hand either. Instead
-# every java.*/javax.* class, method and field the two classes use must already
+# every java.*/javax.* class, method and field these classes use must already
 # be used by another class in the jar, or be on the ALLOWED list below.
 #
 # Needs: a JDK 9 or newer, python3 and the ECJ jar (see build_aa_jar.sh).
@@ -28,6 +29,9 @@ PKG=de/audi/app/terminalmode/smartphone/androidauto2/nav
 SOURCES=(
     "$REPO/lsd/$PKG/EvDataFeed.java"
     "$REPO/lsd/$PKG/EvChargeRecorder.java"
+    "$REPO/lsd/$PKG/EvChargeLog.java"
+    "$REPO/lsd/$PKG/EvFileWorker.java"
+    "$REPO/lsd/$PKG/EvFiles.java"
 )
 # same compiler flags as build_aa_jar.sh
 FLAGS=(-1.4 -source 1.4 -target 1.4 -g:lines,source -nowarn)
@@ -57,13 +61,13 @@ done < <(find "$WORK/out" -name '*.class')
 python3 -I - "$AA_JAR" "$WORK/out" "$WORK/stubs" "$WORK/new.jar" "$PKG" <<'PY'
 import os, re, struct, sys, zipfile
 src, out, stubs, dst, pkg = sys.argv[1:6]
-OURS = re.compile(re.escape(pkg) + r"/(EvDataFeed|EvChargeRecorder)(\$[^/]*)?\.class")
+CLASSES = ("EvDataFeed", "EvChargeRecorder", "EvChargeLog", "EvFileWorker", "EvFiles")
+OURS = re.compile(re.escape(pkg) + "/(" + "|".join(CLASSES) + r")(\$[^/]*)?\.class")
 
 # Library references no other class in the jar has, with the reason each is safe on the unit.
 RAN = "used by EvDataFeed as shipped on 2026-12-22, which runs on the car"
 ALLOWED = dict.fromkeys("""
 java/io/FileReader.<init>:(Ljava/lang/String;)V
-java/io/FileWriter.<init>:(Ljava/io/File;Z)V
 java/lang/Boolean.valueOf:(Z)Ljava/lang/Boolean;
 java/lang/Class.forName:(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;
 java/lang/Class.getField:(Ljava/lang/String;)Ljava/lang/reflect/Field;
@@ -77,7 +81,6 @@ java/util/Map$Entry.getKey:()Ljava/lang/Object;
 java/util/Map$Entry.getValue:()Ljava/lang/Object;
 java/util/Map.entrySet:()Ljava/util/Set;
 java/util/Map.get:(Ljava/lang/Object;)Ljava/lang/Object;
-java/util/Map.hashCode:()I
 java/util/Map.put:(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 java/util/Set
 java/util/Set.iterator:()Ljava/util/Iterator;
@@ -123,7 +126,7 @@ def tree(d):
 
 new = {n: open(p, "rb").read() for n, p in tree(out).items()}
 wrong = [n for n in new if not OURS.fullmatch(n)]
-if wrong or not {pkg + "/EvDataFeed.class", pkg + "/EvChargeRecorder.class"} <= set(new):
+if wrong or not {"%s/%s.class" % (pkg, c) for c in CLASSES} <= set(new):
     sys.exit("error: unexpected compiler output: %s" % sorted(new))
 
 with zipfile.ZipFile(src) as z:

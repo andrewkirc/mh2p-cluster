@@ -1,5 +1,6 @@
 /*
- * Host test for EvChargeRecorder, and its replay mode. Run by ../ev_charge_recorder_test.sh.
+ * Host test for EvChargeRecorder and EvChargeLog, and the replay mode. Run by
+ * ../ev_charge_recorder_test.sh. Everything runs on one thread here; EvFileWorkerTest has the real one.
  */
 package de.audi.app.terminalmode.smartphone.androidauto2.nav;
 
@@ -41,8 +42,55 @@ public final class EvChargeRecorderTest {
         fileErrors();
         trimming();
         powerLossWhileTrimming();
+        copyAtStart();
+        lostEnd();
+        neverTooLarge();
+        oldFileCannotComeBack();
+        check("the copy always was the file and Z1, " + copies + " times", copyWrong == null && copies > 100);
+        if (copyWrong != null) System.out.println("    " + copyWrong);
+        check("the file never was above 64000 bytes, largest " + largest, largest <= 64000L && largest > 63000L);
         System.out.println(passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
+    }
+
+    /* ---- recorder and store without the thread between them ---- */
+
+    private static int copies;
+    private static String copyWrong;
+    private static long largest;
+
+    private static class Rec extends EvChargeRecorder {
+        final String f;
+        final EvFiles files;
+        final EvChargeLog log;
+        int errors;
+        Exception last;
+        Rec(String f, EvFiles files) {
+            super(null);
+            this.f = f;
+            this.files = files;
+            log = new EvChargeLog(files, f, f + ".ram");
+        }
+        void emit(EvChargeLog.Event e) {
+            try {
+                log.add(e);
+                copyIsRight(f);
+            } catch (Exception x) {
+                errors++;
+                last = x;
+            }
+            largest = Math.max(largest, new File(f).length());
+        }
+    }
+
+    private static Rec rec(String f) { return new Rec(f, new EvFiles()); }
+
+    private static boolean copyIsRight(String f) throws Exception {
+        String s = new File(f).exists() ? read(f) : "";
+        copies++;
+        boolean ok = read(f + ".ram").equals(s + (s.length() == 0 || s.endsWith("\n") ? "" : "\n") + "Z1\n");
+        if (!ok && copyWrong == null) copyWrong = f;
+        return ok;
     }
 
     /* ---- a car ---- */
@@ -53,11 +101,11 @@ public final class EvChargeRecorderTest {
             200, 180, 185, 190, 225, 250, 310, 400, 450, 800 };
 
     private static class Car {
-        final EvChargeRecorder r;
+        final Rec r;
         long now = 1000000L;
         double max = 75000.0;
         double soc;
-        Car(EvChargeRecorder r, double soc) { this.r = r; this.soc = soc; }
+        Car(Rec r, double soc) { this.r = r; this.soc = soc; }
 
         static double watts(int band) { return 3750.0 * 3600.0 / SECS[band]; }
         static int band(double soc) { return Math.min(19, (int) Math.floor(soc / 5.0 + 1e-9)); }
@@ -82,7 +130,7 @@ public final class EvChargeRecorderTest {
 
     private static void plainCharge() throws Exception {
         String f = file();
-        EvChargeRecorder r = new EvChargeRecorder(f);
+        Rec r = rec(f);
         Car c = new Car(r, 54.0);
         r.temperature(true, 0.4);
         c.state(0, 1, 0);
@@ -148,7 +196,7 @@ public final class EvChargeRecorderTest {
     /* 0.05 kWh steps like the car's, a callback only when the value changes, late by up to 2 s */
     private static void realisticCharge() throws Exception {
         String f = file();
-        EvChargeRecorder r = new EvChargeRecorder(f);
+        Rec r = rec(f);
         long now = 5000L;
         double wh = 40000.0, max = 75000.0;
         float last = 0f;
@@ -183,7 +231,7 @@ public final class EvChargeRecorderTest {
     /* Full energy rises and wobbles, so the state of charge falls back over edges just crossed. */
     private static void maxEnergyMoves() throws Exception {
         String f = file();
-        EvChargeRecorder r = new EvChargeRecorder(f);
+        Rec r = rec(f);
         double wh = 39000.0, max = 73250.0;
         long now = 20000L;
         r.charge(now, 1, 2, 2, 140);
@@ -213,7 +261,7 @@ public final class EvChargeRecorderTest {
         Car c = charge(f, 42.0, 57.0);
         check("restart: two bands before", lines(f).length == 2);
         /* restarted inside band 11: clock at 0 again, charge state first unknown */
-        Car d = new Car(new EvChargeRecorder(f), 61.0);
+        Car d = new Car(rec(f), 61.0);
         d.now = 11000L;
         d.r.charge(d.now, 2, -1, -1, -1);
         d.energy();
@@ -236,7 +284,7 @@ public final class EvChargeRecorderTest {
     private static void restartAfterCharge() throws Exception {
         String f = file();
         charge(f, 42.0, 57.0);
-        Car d = new Car(new EvChargeRecorder(f), 57.0);
+        Car d = new Car(rec(f), 57.0);
         d.now = 11000L;
         d.wait(300);
         check("off after a restart: no E1 while the state is unknown", lines(f).length == 2);
@@ -324,6 +372,16 @@ public final class EvChargeRecorderTest {
         c.to(81.0);
         String[] l = lines(f);
         check("replug after 130 s: E1, then session 2", l.length == 4 && l[2].startsWith("E1,1,") && l[3].startsWith("C1,2,15,"));
+        c.state(0, 1, 0);
+        c.wait(300);
+        check("second charge has its E1 too", lines(f).length == 5 && lines(f)[4].startsWith("E1,2,"));
+        /* driven down to 40 % and charged again */
+        c.soc = 40.0;
+        c.state(2, 2, 130);
+        c.energy();
+        c.to(51.0);
+        check("charge after a drive", lines(f).length == 6 && lines(f)[5].startsWith("C1,3,9,"));
+        eventsCount();
         /* unplugged before the first band was full: nothing to end */
         f = file();
         c = charge(f, 52.0, 57.0);
@@ -332,17 +390,38 @@ public final class EvChargeRecorderTest {
         check("no band, no E1", !new File(f).exists());
     }
 
+    /* what the store gets to tell the charges apart when an event is lost */
+    private static void eventsCount() throws Exception {
+        final StringBuffer got = new StringBuffer();
+        Car c = new Car(new Rec("unused", new EvFiles()) {
+            void emit(EvChargeLog.Event e) { got.append(e.charge + " " + Math.round(e.firstSoc) + " " + e.band + "|"); }
+        }, 54.0);
+        for (int i = 0; i < 2; i++) {
+            c.state(2, 2, 130);
+            c.energy();
+            c.to(i == 0 ? 66.0 : 81.0);
+            c.state(0, 1, 0);
+            c.wait(300);
+            c.soc = 73.0;
+        }
+        c.state(2, 2, 130);
+        c.state(0, 1, 0);
+        c.wait(300);
+        /* Math.round(NaN) is 0: there was no sample */
+        check("events: " + got, got.toString().equals("0 54 11|0 54 12|0 54 -1|1 73 15|1 73 -1|2 0 -1|"));
+    }
+
     private static void acNever() throws Exception {
         String f = file();
         int[] modes = { 0, 1, 3, 4 };
         for (int i = 0; i < modes.length; i++) {
-            Car c = new Car(new EvChargeRecorder(f), 41.0);
+            Car c = new Car(rec(f), 41.0);
             c.state(modes[i], 2, 32);
             c.to(62.0);
             c.state(0, 1, 0);
             c.wait(200);
         }
-        Car c = new Car(new EvChargeRecorder(f), 41.0);
+        Car c = new Car(rec(f), 41.0);
         c.state(2, 1, 100);          /* DC, but not charging yet */
         c.to(62.0);
         check("AC, conditioning and not yet charging: nothing written", !new File(f).exists());
@@ -354,7 +433,7 @@ public final class EvChargeRecorderTest {
 
     private static void invalidValues() throws Exception {
         String f = file();
-        EvChargeRecorder r = new EvChargeRecorder(f);
+        Rec r = rec(f);
         Car c = new Car(r, 54.0);
         c.state(5, 2, 130);
         c.energy();
@@ -377,7 +456,7 @@ public final class EvChargeRecorderTest {
 
     private static void currentCodes() throws Exception {
         String f = file();
-        EvChargeRecorder r = new EvChargeRecorder(f);
+        Rec r = rec(f);
         Car c = new Car(r, 54.0);
         c.state(2, 2, 254);
         c.state(2, 2, 240);
@@ -449,51 +528,38 @@ public final class EvChargeRecorderTest {
     private static void fileErrors() throws Exception {
         String f = file();
         final boolean[] full = { true };
-        EvChargeRecorder r = new EvChargeRecorder(f) {
+        Rec r = new Rec(f, new EvFiles() {
             void write(String name, boolean append, byte[] data) throws Exception {
                 if (full[0]) throw new java.io.IOException("disk full");
                 super.write(name, append, data);
             }
-        };
+        });
         Car c = new Car(r, 54.0);
         c.state(5, 2, 130);
         c.energy();
-        int thrown = 0;
-        while (c.soc < 61.0) {
-            try { c.step(); } catch (java.io.IOException e) { thrown++; }
-        }
+        c.to(61.0);
+        int errors = r.errors;
         full[0] = false;
         c.to(66.0);
         String[] l = lines(f);
-        check("cannot write: reported once, next band exact", thrown == 1 && l.length == 1
+        check("cannot write: reported once, next band exact", errors == 1 && l.length == 1
                 && l[0].startsWith("C1,1,12,") && fields(l[0])[4].equals("185"));
         full[0] = true;
         c.state(0, 1, 0);
-        thrown = 0;
-        for (int i = 0; i < 30; i++) {
-            try { c.wait(10); } catch (java.io.IOException e) { thrown++; }
-        }
-        check("cannot write E1: tried once", thrown == 1);
+        c.wait(300);
+        check("cannot write E1: tried once", r.errors == 2);
         /* the folder is missing */
-        r = new EvChargeRecorder(new File(dir, "nowhere/evcharge.log").getPath());
+        r = rec(new File(dir, "nowhere/evcharge.log").getPath());
         c = new Car(r, 54.0);
         c.state(5, 2, 130);
         c.energy();
-        thrown = 0;
-        while (c.soc < 71.0) {
-            try { c.step(); } catch (Exception e) { thrown++; }
-        }
-        check("folder missing: one error per band", thrown == 3);
+        c.to(71.0);
+        check("folder missing: one error per band", r.errors == 3);
         /* there, but not readable: must not start again at session 1 */
         File d = new File(file());
         d.mkdir();
-        thrown = 0;
-        c = new Car(new EvChargeRecorder(d.getPath()), 54.0);
-        c.state(5, 2, 130);
-        for (int i = 0; i < 60; i++) {
-            try { c.step(); } catch (Exception e) { thrown++; }
-        }
-        check("unreadable: errors, nothing written", thrown > 0 && d.isDirectory());
+        c = charge(d.getPath(), 54.0, 61.0);
+        check("unreadable: an error, no copy", c.r.errors == 1 && !new File(d.getPath() + ".ram").exists());
     }
 
     /* a file just under the limit: the next line makes it trim */
@@ -550,7 +616,7 @@ public final class EvChargeRecorderTest {
             String before = read(f);
             final int at = stop;
             final int[] renames = { 0 };
-            EvChargeRecorder r = new EvChargeRecorder(f) {
+            Rec r = new Rec(f, new EvFiles() {
                 boolean dead;
                 void write(String name, boolean append, byte[] data) throws Exception {
                     if (dead) throw new Error("dead");
@@ -567,7 +633,7 @@ public final class EvChargeRecorderTest {
                     if (++renames[0] == at) throw new Error("power loss");
                     return super.rename(from, to);
                 }
-            };
+            });
             Car c = new Car(r, 54.0);
             c.state(5, 2, 130);
             c.energy();
@@ -590,9 +656,149 @@ public final class EvChargeRecorderTest {
                 && read(f).indexOf("C1," + (last[0] + 1) + ",13,") > 0);
     }
 
+    private static void copyAtStart() throws Exception {
+        String f = file();
+        new EvChargeLog(new EvFiles(), f, f + ".ram").copy();
+        check("copy at the start: no history is just Z1", read(f + ".ram").equals("Z1\n") && !new File(f).exists());
+        put(f, "C1,3,10,60000,225,0.5,75000,120,100\nC1,3,11,600");
+        new EvChargeLog(new EvFiles(), f, f + ".ram").copy();
+        check("copy at the start: a cut line does not swallow Z1", copyIsRight(f) && read(f + ".ram").endsWith("600\nZ1\n"));
+        /* power went away in the middle of trimming */
+        put(f + ".old", read(f));
+        new File(f).delete();
+        new EvChargeLog(new EvFiles(), f, f + ".ram").copy();
+        check("copy at the start: history from .old", copyIsRight(f) && read(f).startsWith("C1,3,10,"));
+        /* the copy fails once: the next event repeats it, even one that stores nothing */
+        final boolean[] fail = { true };
+        Rec r = new Rec(f, new EvFiles() {
+            void write(String name, boolean append, byte[] data) throws Exception {
+                if (fail[0] && name.endsWith(".ram")) throw new java.io.IOException("no room");
+                super.write(name, append, data);
+            }
+        });
+        r.emit(new EvChargeLog.Event(0, 60.0, 12, ",1,2,NA,3,NA,4"));
+        fail[0] = false;
+        check("copy failed: the line is stored", r.errors == 1 && read(f).endsWith("\nC1,3,12,1,2,NA,3,NA,4\n") && read(f + ".ram").indexOf(",12,") < 0);
+        r.emit(new EvChargeLog.Event(1, Double.NaN, -1, ",5"));
+        check("copy failed: made up for later", r.errors == 1 && read(f + ".ram").indexOf(",12,") > 0);
+        /* the same when it is the first copy that fails */
+        r = new Rec(f, r.files);
+        new File(f + ".ram").delete();
+        fail[0] = true;
+        try { r.log.copy(); } catch (java.io.IOException e) { r.errors++; }
+        fail[0] = false;
+        r.emit(new EvChargeLog.Event(1, Double.NaN, -1, ",5"));
+        check("first copy failed: made up for later", r.errors == 1 && read(f + ".ram").indexOf(",12,") > 0);
+        /* larger than it should ever be */
+        f = file();
+        StringBuffer sb = new StringBuffer();
+        for (int i = 0; i < 3000; i++) sb.append("C1,7,10,60000,225,0.5,75000,120," + (1000 + i) + "\n");
+        put(f, sb.toString());
+        r = rec(f);
+        r.log.copy();
+        check("too large at the start: only the end is copied", read(f + ".ram").length() < 64100 && read(f + ".ram").endsWith(",3999\nZ1\n"));
+        r.emit(new EvChargeLog.Event(0, 90.0, 18, ",1,2,NA,3,NA,4"));
+        check("too large at the start: trimmed first", r.errors == 0 && read(f).length() < 41000 && read(f).endsWith("\nC1,8,18,1,2,NA,3,NA,4\n"));
+    }
+
+    /* the queue was full when the charge ended: its event never came */
+    private static void lostEnd() throws Exception {
+        String f = file();
+        Rec r = rec(f);
+        r.emit(new EvChargeLog.Event(0, 52.0, 11, ",1,2,NA,3,NA,4"));
+        r.emit(new EvChargeLog.Event(1, 57.0, 12, ",1,2,NA,3,NA,4"));
+        r.emit(new EvChargeLog.Event(1, 57.0, -1, ",9"));
+        check("end lost: the next charge is a new session", read(f).endsWith("\nC1,2,12,1,2,NA,3,NA,4\nE1,2,9\n"));
+        /* also when it is the first event after a restart */
+        put(f, "C1,3,10,60000,225,0.5,75000,120,100\n");
+        r = rec(f);
+        r.emit(new EvChargeLog.Event(1, 57.0, 12, ",1,2,NA,3,NA,4"));
+        check("end lost after a restart: a new session", read(f).endsWith("\nC1,4,12,1,2,NA,3,NA,4\n"));
+    }
+
+    private static final String[] TROUBLE = { "rename fails", "the 2nd rename fails", "the temp file cannot be written",
+            "the temp file is short", "the disk is full" };
+
+    /* a nearly full file that cannot be trimmed: it grows to the limit and not further */
+    private static void neverTooLarge() throws Exception {
+        for (int kind = 0; kind < TROUBLE.length; kind++) {
+            final int k = kind;
+            final boolean[] on = { true };
+            final String f = fullFile(new int[1]);
+            Rec r = new Rec(f, new EvFiles() {
+                void write(String name, boolean append, byte[] data) throws Exception {
+                    boolean tmp = name.endsWith(".tmp");
+                    if (on[0] && ((tmp && (k == 2 || k == 3)) || (k == 4 && new File(f).length() > 59900L && !name.endsWith(".ram")))) {
+                        byte[] half = new byte[k == 2 ? 0 : data.length / 2];
+                        System.arraycopy(data, 0, half, 0, half.length);
+                        super.write(name, append, half);
+                        if (k == 3) return;
+                        throw new java.io.IOException("no space");
+                    }
+                    super.write(name, append, data);
+                }
+                boolean rename(String from, String to) {
+                    if (on[0] && (k == 0 || (k == 1 && from.endsWith(".tmp")))) return false;
+                    return super.rename(from, to);
+                }
+            });
+            String full = "";
+            int fulls = 0;
+            boolean ok = true;
+            int seen = 0;
+            for (int i = 0; i < 300; i++) {
+                r.emit(new EvChargeLog.Event(i / 10, 50.0, i % 10, ",60000,225,0.5,75000,120," + (100000 + i)));
+                if (r.errors != seen && String.valueOf(r.last).indexOf("is full") > 0) { fulls++; full = r.last.getMessage().substring(f.length()); }
+                seen = r.errors;
+                ok &= new File(f).length() <= 64000L;
+            }
+            String s = read(f);
+            check(TROUBLE[k] + ": stops at " + s.length(), ok && s.length() > 60000 && s.length() <= 64000);
+            check(TROUBLE[k] + ": said once: " + full, fulls == 1);
+            on[0] = false;
+            r.emit(new EvChargeLog.Event(9999, 50.0, 3, ",60000,225,0.5,75000,120,999999"));
+            s = read(f);
+            check(TROUBLE[k] + ": goes on afterwards", s.length() < 41000 && s.endsWith(",3,60000,225,0.5,75000,120,999999\n")
+                    && Integer.parseInt(fields(s.substring(s.lastIndexOf("C1,")))[1]) > 100);
+            check(TROUBLE[k] + ": the full file stays until the next line", new File(f + ".old").length() > 60000L);
+            if (k != 0) continue;
+            on[0] = true;
+            seen = r.errors;
+            fulls = 0;
+            for (int i = 0; i < 700; i++) {
+                r.emit(new EvChargeLog.Event(10000, 50.0, i % 20, ",60000,225,0.5,75000,120,999999"));
+                if (r.errors != seen && String.valueOf(r.last).indexOf("is full") > 0) fulls++;
+                seen = r.errors;
+            }
+            check(TROUBLE[k] + " again: said again", fulls == 1);
+        }
+    }
+
+    /* .old holds the history and cannot be renamed back: nothing may start again at session 1 */
+    private static void oldFileCannotComeBack() throws Exception {
+        final boolean[] on = { true };
+        String f = file();
+        put(f + ".old", "C1,41,10,60000,225,0.5,75000,120,100\nE1,41,200\n");
+        Rec r = new Rec(f, new EvFiles() {
+            boolean rename(String from, String to) { return !on[0] && super.rename(from, to); }
+        });
+        r.emit(new EvChargeLog.Event(0, 50.0, 3, ",1,2,NA,3,NA,4"));
+        check(".old cannot come back: nothing stored, nothing lost", r.errors == 1 && !new File(f).exists()
+                && new File(f + ".old").exists() && !new File(f + ".ram").exists());
+        on[0] = false;
+        r.emit(new EvChargeLog.Event(0, 50.0, 4, ",1,2,NA,3,NA,4"));
+        check(".old came back: numbers go on", read(f).endsWith("E1,41,200\nC1,42,4,1,2,NA,3,NA,4\n"));
+    }
+
+    private static void put(String f, String s) throws Exception {
+        FileOutputStream os = new FileOutputStream(f);
+        os.write(s.getBytes("ISO-8859-1"));
+        os.close();
+    }
+
     /* a new recorder charging from .. to at 130 A, still plugged in */
     private static Car charge(String f, double from, double to) throws Exception {
-        Car c = new Car(new EvChargeRecorder(f), from);
+        Car c = new Car(rec(f), from);
         c.state(5, 2, 130);
         c.energy();
         c.to(to);
@@ -617,8 +823,11 @@ public final class EvChargeRecorderTest {
         }
         in.close();
         if (rows.isEmpty()) throw new IllegalArgumentException("no samples in " + csv);
-        int before = new File(out).exists() ? lines(out).length : 0;
-        EvChargeRecorder r = new EvChargeRecorder(out);
+        /* the output is the copy for evroute.so: the history and Z1 */
+        if (new File(out).exists() && read(out).endsWith("Z1\n")) put(out, read(out).substring(0, read(out).length() - 3));
+        int before = lines(out).length;
+        Rec r = rec(out);
+        r.log.copy();
         if (!"NA".equals(temp)) r.temperature(true, Double.parseDouble(temp));
         long shift = 0L, now = 0L;
         for (int run = 0; run < runs; run++) {
@@ -634,7 +843,11 @@ public final class EvChargeRecorderTest {
             for (int i = 0; i < 14; i++) { now += 10000L; r.tick(now); }
             shift = now + 3600000L;
         }
-        int after = new File(out).exists() ? lines(out).length : 0;
+        int after = lines(out).length;
+        if (r.errors > 0) throw r.last;
+        if (!copyIsRight(out)) throw new IllegalStateException("the copy is not the history and Z1");
+        new File(out + ".old").delete();
+        if (!new File(out + ".ram").renameTo(new File(out))) throw new IllegalStateException("cannot write " + out);
         System.out.println("replay: " + rows.size() + " samples x " + runs + ", " + (after - before)
                 + " lines added to " + out + (before > 0 ? " (had " + before + ")" : ""));
     }

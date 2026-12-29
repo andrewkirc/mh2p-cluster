@@ -12,7 +12,15 @@
  *  - /mnt/ota/modkit/Logs/evdata.log  every callback with all fields (first 20 per callback, then
  *                                     every 50th), for working out the unit codes on the car;
  *                                     rotates to evdata.log.1 at 400 KB
- *  - /mnt/ota/modkit/Logs/evcharge.log  measured DC charging power, see EvChargeRecorder
+ *  - /mnt/ota/modkit/Logs/evcharge.log  measured DC charging power, see EvChargeRecorder and
+ *                                     EvChargeLog
+ *  - /tmp/evcharge                    copy of evcharge.log for evroute, ending in Z1
+ *
+ * The flash can be slow: only the thread of EvFileWorker writes to /mnt/ota, the callbacks and the
+ * heartbeat just hand over what is to be written. /tmp is RAM.
+ *
+ * A callback without a valid value sets the state of its values to 0 in /tmp/evdata, and a service
+ * that goes away does so for all of its values: an old number must not pass for a current one.
  *
  * Listener: a java.lang.reflect.Proxy over DSICarEcoListener / DSICarHybridListener, so only the
  * callbacks used here need code and every other one is a no-op. Attribute ids are the constants
@@ -27,7 +35,6 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
 import java.io.FileOutputStream;
-import java.io.FileWriter;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -49,6 +56,7 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
     private static final String LOG = "/mnt/ota/modkit/Logs/evdata.log";
     private static final long LOG_MAX = 400000L;
     private static final String CHARGE_LOG = "/mnt/ota/modkit/Logs/evcharge.log";
+    private static final String CHARGE_COPY = "/tmp/evcharge";
 
     private static final String ECO_IFC = "org.dsi.ifc.careco.DSICarEco";
     private static final String ECO_LSN = "org.dsi.ifc.careco.DSICarEcoListener";
@@ -65,6 +73,14 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
     /* DSICarHybrid: HYBRIDCHARGE 2, BATTERYCONTROLCHARGESTATE 8 */
     private static final int[] HYB_ATTRS = { 2, 8 };
 
+    /* the callbacks of DSICarEco whose values have a state; those of DSICarHybrid have none */
+    private static final String[] ECO_CALLBACKS = { "updateRDResidualEnergy1", "updateRDMaxRange1",
+            "updateRDCurrentRange", "updateRDEnergyRange", "updateRDConsumptionSpeedRelatedCurrentMode",
+            "updateRDConsumptionConsumersCurrentMode", "updateRDGradeConsumption", "updateRDTargetSOCCharging" };
+    /* fields of a value; the state comes last */
+    private static final String[] VALUE = { "value", "state" };
+    private static final String[] RANGE = { "currentRangeValue", "currentRangeUnit", "state" };
+
     private static EvDataFeed instance;
     private static int heartbeatS = 10;   /* interval_s from evroute.conf, same clamp as evroute.c */
 
@@ -75,7 +91,9 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
     private Object listener;            /* the proxy */
 
     private static final Map values = new TreeMap();   /* key -> String, written to /tmp/evdata */
+    private static boolean changed;                    /* a value is another one since the last write */
     private static final Map counts = new HashMap();   /* callback name -> Integer */
+    private static EvFileWorker worker;                /* null: nothing is logged or recorded */
     private static EvChargeRecorder recorder;          /* null when it could not be created */
     private static int recorderFailures;
 
@@ -92,6 +110,7 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
             if (instance != null || !new File(CONF).exists()) {
                 return;
             }
+            startWorker();
             log("start: tracking " + ECO_IFC + " and " + HYB_IFC);
             startRecorder();
             instance = new EvDataFeed(context, ECO_IFC, ECO_LSN, ECO_ATTRS);
@@ -104,9 +123,21 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
         }
     }
 
-    private static void startRecorder() {
+    /* Without the worker the feed runs all the same, but logs and records nothing. */
+    private static void startWorker() {
+        if (worker != null) return;
         try {
-            recorder = new EvChargeRecorder(CHARGE_LOG);
+            EvFiles files = new EvFiles();
+            EvFileWorker w = new EvFileWorker(files, LOG, LOG_MAX, new EvChargeLog(files, CHARGE_LOG, CHARGE_COPY));
+            w.start();
+            worker = w;
+        } catch (Throwable ignore) { }
+    }
+
+    private static void startRecorder() {
+        if (worker == null) return;
+        try {
+            recorder = new EvChargeRecorder(worker);
         } catch (Throwable t) {
             log("charge recorder not available (continuing): " + t);
         }
@@ -198,8 +229,13 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
             r = new BufferedReader(new FileReader(CONF));
             String line;
             while ((line = r.readLine()) != null) {
-                line = line.trim();
-                if (line.startsWith("interval_s=")) s = Integer.parseInt(line.substring(11).trim());
+                int eq = line.indexOf('=');
+                if (eq < 0 || !"interval_s".equals(line.substring(0, eq).trim())) continue;
+                /* the number at the start, 0 without one: like atoi in evroute.c */
+                String v = line.substring(eq + 1).trim();
+                int n = 0;
+                while (n < v.length() && v.charAt(n) >= '0' && v.charAt(n) <= '9') n++;
+                s = n == 0 ? 0 : Integer.parseInt(v.substring(0, n));
             }
         } catch (Throwable t) {
             log("interval_s not read, using " + s + ": " + t);
@@ -247,7 +283,22 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
 
     public void removedService(ServiceReference reference, Object service) {
         log(trackedIfc + ": service removed");
-        if (KOMBI_IFC.equals(trackedIfc)) temperatureGone();
+        try {
+            if (ECO_IFC.equals(trackedIfc)) gone(ECO_CALLBACKS);
+            if (KOMBI_IFC.equals(trackedIfc)) gone(new String[] { TEMP_CALLBACK });
+        } catch (Throwable t) {
+            log(trackedIfc + ": removal failed: " + t);
+        }
+    }
+
+    /* the service of these callbacks went away: as if each came once more, not valid */
+    private static synchronized void gone(String[] callbacks) {
+        Object[] none = { null, new Integer(0) };
+        for (int i = 0; i < callbacks.length; i++) {
+            extract(callbacks[i], none);
+            record(callbacks[i], none);
+        }
+        publish();
     }
 
     /* InvocationHandler: every listener callback lands here. */
@@ -277,12 +328,16 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
         if (n <= 20 || n % 50 == 0 || always) {
             log("#" + n + " " + name + " " + describe(args));
         }
-        boolean changed = extract(name, args);
-        if (changed) {
-            values.put("ts", Long.toString(System.currentTimeMillis() / 1000L));
-            write();
-        }
+        extract(name, args);
+        publish();
         record(name, args);
+    }
+
+    private static void publish() {
+        if (!changed) return;
+        changed = false;
+        values.put("ts", Long.toString(System.currentTimeMillis() / 1000L));
+        write();
     }
 
     /* Passes what the charge recorder needs on to it; without a name only the time moves on. Called
@@ -315,13 +370,6 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
         }
     }
 
-    private static synchronized void temperatureGone() {
-        if (values.get("outside_temp.state") == null) return;
-        values.put("outside_temp.state", "0");
-        write();
-        record(TEMP_CALLBACK, new Object[] { null, new Integer(0) });
-    }
-
     /* Celsius, NaN when not valid. Only the callback's valid flag (1) counts: on one MIB2 car the
      * struct's own state stayed unset. That one is in the callback log. Unit 0 = C, 1 = F. */
     private static double outsideTempC(Object[] a) {
@@ -342,66 +390,73 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
         return o instanceof Number ? ((Number) o).intValue() : -1;
     }
 
-    /* Pull the values evroute will use. Raw numbers with their unit/state codes; evroute converts. */
-    private static boolean extract(String name, Object[] a) {
-        if (a == null || a.length == 0) return false;
-        int before = values.hashCode();
+    /* Pull the values evroute will use. Raw numbers with their unit/state codes; evroute converts.
+     * The last argument of every callback here is its valid flag, 1 = valid. */
+    private static void extract(String name, Object[] a) {
+        if (a == null || a.length == 0) return;
+        boolean valid = code(a[a.length - 1]) == 1;
+        Object first = valid ? a[0] : null;                    /* null: nothing valid in it */
+        Object second = valid && a.length > 2 ? a[1] : null;
         if ("updateHybridCharge".equals(name)) {
-            put("hybrid_charge", a[0]);
+            if (valid) put("hybrid_charge", a[0]);
         } else if ("updateRDResidualEnergy1".equals(name)) {
-            putFields("residual_energy", a[0], new String[] { "value", "unit", "state" });
+            putFields("residual_energy", first, new String[] { "value", "unit", "state" });
         } else if ("updateRDMaxRange1".equals(name)) {
-            putFields("max_range", a[0], new String[] { "currentRangeValue", "currentRangeUnit", "state" });
+            putFields("max_range", first, RANGE);
         } else if ("updateRDCurrentRange".equals(name)) {
-            Object total = field(a[0], "totalRange");
-            Object primary = field(a[0], "primaryRange");
-            putFields("range_total", total, new String[] { "currentRangeValue", "currentRangeUnit", "state" });
-            putFields("range_primary", primary, new String[] { "currentRangeValue", "currentRangeUnit", "state" });
-        } else if ("updateRDEnergyRange".equals(name) && a.length >= 2) {
-            put("energy_range_kind", a[0]);
-            putFields("energy_range", field(a[1], "energyRange"), new String[] { "value", "state" });
-            putFields("energy_range_max", field(a[1], "maxEnergyRange"), new String[] { "value", "state" });
-            if (a.length >= 3) put("energy_range_unit", a[2]);
-        } else if ("updateRDConsumptionSpeedRelatedCurrentMode".equals(name) && a.length >= 3) {
-            put("speed_cons_unit", a[0]);
-            for (int i = 1; i <= 10; i++) {
-                putFields("speed_cons_" + i, field(a[1], "realValue" + i), new String[] { "value", "state" });
+            putFields("range_total", field(first, "totalRange"), RANGE);
+            putFields("range_primary", field(first, "primaryRange"), RANGE);
+        } else if ("updateRDEnergyRange".equals(name)) {
+            Object max = field(second, "maxEnergyRange");
+            if (valid) put("energy_range_kind", a[0]);
+            putFields("energy_range", field(second, "energyRange"), VALUE);
+            putFields("energy_range_max", max, VALUE);
+            if (valid && a.length > 3) put("energy_range_unit", a[2]);
+            /* stays when the energy is not valid any more */
+            if (code(field(max, "state")) == 1 && number(field(max, "value")) > 0f) {
+                put("energy_range_max.last", field(max, "value"));
             }
-            putFields("speed_threshold", a[2], new String[] { "value", "state" });
-        } else if ("updateRDConsumptionConsumersCurrentMode".equals(name) && a.length >= 2) {
-            put("aux_unit", a[0]);
-            putFields("aux_tme_interior", field(a[1], "tmeInterior"), new String[] { "value", "state" });
-            putFields("aux_tme_components", field(a[1], "tmeComponents"), new String[] { "value", "state" });
-            putFields("aux_comfort", field(a[1], "comfortNetwork"), new String[] { "value", "state" });
-            putFields("aux_residual", field(a[1], "residualNetwork"), new String[] { "value", "state" });
+        } else if ("updateRDConsumptionSpeedRelatedCurrentMode".equals(name)) {
+            if (valid) put("speed_cons_unit", a[0]);
+            for (int i = 1; i <= 10; i++) {
+                putFields("speed_cons_" + i, field(second, "realValue" + i), VALUE);
+            }
+            putFields("speed_threshold", valid && a.length > 3 ? a[2] : null, VALUE);
+        } else if ("updateRDConsumptionConsumersCurrentMode".equals(name)) {
+            if (valid) put("aux_unit", a[0]);
+            putFields("aux_tme_interior", field(second, "tmeInterior"), VALUE);
+            putFields("aux_tme_components", field(second, "tmeComponents"), VALUE);
+            putFields("aux_comfort", field(second, "comfortNetwork"), VALUE);
+            putFields("aux_residual", field(second, "residualNetwork"), VALUE);
         } else if ("updateRDGradeConsumption".equals(name)) {
-            putFields("grade_rise", field(a[0], "riseConsumption"), new String[] { "value", "state" });
-            putFields("grade_fall", field(a[0], "fallConsumption"), new String[] { "value", "state" });
+            putFields("grade_rise", field(first, "riseConsumption"), VALUE);
+            putFields("grade_fall", field(first, "fallConsumption"), VALUE);
         } else if ("updateBatteryControlChargeState".equals(name)) {
-            putFields("charge", a[0], new String[] { "chargeMode", "chargeState", "currentChargeLevel",
+            putFields("charge", first, new String[] { "chargeMode", "chargeState", "currentChargeLevel",
                     "remainingChargeTime", "currentChargeRange", "unitRange", "targetSOC" });
         } else if ("updateRDTargetSOCCharging".equals(name)) {
-            putFields("target_soc", a[0], new String[] { "socValue", "socValueState" });
+            putFields("target_soc", first, new String[] { "socValue", "socValueState" });
         } else if (TEMP_CALLBACK.equals(name)) {
             double c = outsideTempC(a);
-            values.put("outside_temp.state", c == c ? "1" : "0");
-            if (c == c) values.put("outside_temp.value", "" + Math.round(c * 2.0) / 2.0);
-        } else {
-            return false;
+            put("outside_temp.state", c == c ? "1" : "0");
+            if (c == c) put("outside_temp.value", "" + Math.round(c * 2.0) / 2.0);
         }
-        return values.hashCode() != before;
     }
 
     private static void put(String key, Object v) {
-        values.put(key, String.valueOf(v));
+        String s = String.valueOf(v);
+        if (!s.equals(values.put(key, s))) changed = true;
     }
 
+    /* Not valid (null) or a field missing: state 0. "charge" has no state of this kind and stays. */
     private static void putFields(String prefix, Object o, String[] names) {
-        if (o == null) return;
+        boolean all = true;
         for (int i = 0; i < names.length; i++) {
             Object v = field(o, names[i]);
-            if (v != null) values.put(prefix + "." + names[i], String.valueOf(v));
+            if (v != null) put(prefix + "." + names[i], v); else all = false;
         }
+        String last = names[names.length - 1];
+        if (!all && ("state".equals(last) || "socValueState".equals(last))) put(prefix + "." + last, "0");
     }
 
     private static Object field(Object o, String name) {
@@ -475,19 +530,12 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
         return sb.toString();
     }
 
-    private static synchronized void log(String s) {
+    /* Time and order are those of the call; the worker writes it. */
+    private static void log(String s) {
+        EvFileWorker w = worker;
+        if (w == null) return;
         try {
-            File f = new File(LOG);
-            if (f.length() > LOG_MAX) {
-                /* rotate: keep the newest data, at most 2 x LOG_MAX on disk */
-                File old = new File(LOG + ".1");
-                old.delete();
-                f.renameTo(old);
-                f = new File(LOG);
-            }
-            FileWriter w = new FileWriter(f, true);
-            w.write((System.currentTimeMillis() / 1000L) + " " + s + "\n");
-            w.close();
+            w.log(s);
         } catch (Throwable ignore) { }
     }
 }
