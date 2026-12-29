@@ -26,6 +26,9 @@ awk 'BEGIN {
     for (i = 0; i < 40; i++) { printf "%d,%.2f,%.2f,0,1,0\n", t, kwh, max; t += 5 }
 }' > "$tmp/50kw.csv"
 
+# the same charge, 25 % slower
+awk -F, -v OFS=, '/^[0-9]/ { $1 = sprintf("%.0f", $1 * 1.25) } { print }' "$charge" > "$tmp/slow.csv"
+
 replay() { ../../modkit/test/ev_charge_recorder_test.sh replay "$@"; }
 # the recorder's script may run from another folder: give it full paths
 full="$PWD/$charge"
@@ -33,4 +36,10 @@ replay "$full" 0 "$tmp/cold2.log" 2
 replay "$full" 0 "$tmp/cold1.log" 1
 replay "$full" NA "$tmp/na2.log" 2
 replay "$tmp/50kw.csv" 25 "$tmp/50kw.log" 2
-"$tmp/replay" "$charge" "$tmp/cold2.log" "$tmp/cold1.log" "$tmp/na2.log" "$tmp/50kw.log"
+replay "$tmp/slow.csv" 0 "$tmp/slow2.log" 2
+replay "$tmp/slow.csv" 0 "$tmp/slow1.log" 1
+# one charge of each speed in one file, the second renumbered so they stay two sessions
+awk -F, -v OFS=, '$1 == "Z1" { next } FILENAME == ARGV[2] { $2 += 100 } { print } END { print "Z1" }' \
+    "$tmp/cold1.log" "$tmp/slow1.log" > "$tmp/mix.log"
+"$tmp/replay" "$charge" "$tmp/cold2.log" "$tmp/cold1.log" "$tmp/na2.log" "$tmp/50kw.log" \
+    "$tmp/slow2.log" "$tmp/mix.log"

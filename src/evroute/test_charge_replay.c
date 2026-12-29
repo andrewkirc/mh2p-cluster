@@ -1,8 +1,10 @@
 /* Checks the charging curve against one real DC charge (testdata/dc-charge-32F.csv).
  * Build and run: src/evroute/test_charge.sh
- *   test_charge_replay <charge.csv> [<2runs.log> <1run.log> <2runs-no-temp.log> <50kW.log>]
+ *   test_charge_replay <charge.csv> [<2runs.log> <1run.log> <2runs-no-temp.log> <50kW.log>
+ *                                    <2runs-slower.log> <two-speeds.log>]
  * The logs are evcharge.log files made by the recorder from the charge (at 0 C, at 0 C, without a
- * temperature) and from a simulated 50 kW charger (at 25 C). */
+ * temperature), from a simulated 50 kW charger (at 25 C) and from the charge stretched to take 25 %
+ * longer. The last one is one run of the charge and one of the slower one. */
 #include "evroute_core.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,15 +105,19 @@ static int json_array(const char *js, const char *key, unsigned long *out, int n
 static void test_start_curves(const charge_t *c) {
     static const uint32_t placeholder[11] = { 150000, 150000, 150000, 150000, 150000, 150000, 150000,
                                               140000, 100000, 60000, 30000 };
-    uint32_t cold[11], warm[11];
+    uint32_t cold[11], warm[11], none[11];
+    ev_curve_for_temp(0, 0.0, NULL, DC_MAX_W, none);
     ev_curve_for_temp(1, 0.0, NULL, DC_MAX_W, cold);
     ev_curve_for_temp(1, 20.0, NULL, DC_MAX_W, warm);
     printf("measured %.0f to %.1f %%: %.1f min\n", c->from * 100, c->to * 100, c->minutes);
     show("cold start curve", predict(cold, c), c);
+    show("no temperature", predict(none, c), c);
     show("old placeholder", predict(placeholder, c), c);
     show("warm start curve", predict(warm, c), c);
     CHECK(c->minutes > 30 && c->minutes < 36);
     CHECK(close_to(predict(cold, c), c));
+    CHECK(close_to(predict(none, c), c));
+    CHECK(memcmp(none, cold, sizeof none) == 0);
     CHECK(predict(placeholder, c) < c->minutes * 0.6);
     CHECK(predict(warm, c) < 20.0);
 }
@@ -163,11 +169,14 @@ static char *slurp(const char *path) {
 /* Two runs of the charge at range r: points 60, 70 and 80 % are learned there and nowhere else.
  * 90 % needs 85..95 %, which the charge does not finish. */
 static void check_learned(const char *log, int r, ev_learned_t *ln) {
-    int got = ev_learn_parse(slurp(log), ln);
+    const char *text = slurp(log);
+    size_t len = strlen(text);
+    CHECK(len >= 3 && !strcmp(text + len - 3, "Z1\n"));   /* the recorder's copy is complete */
+    int got = ev_learn_parse(text, ln);
     CHECK(ln->limited == 0);
     CHECK(ln->sessions[r] == 2);
     CHECK(got == 3);
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < EV_RANGES; k++)
         for (int i = 0; i <= 10; i++) CHECK(ln->has[k][i] == (k == r && i >= 6 && i <= 8));
     printf("learned (range %d), kW:", r);
     for (int i = 0; i <= 10; i++)
@@ -187,7 +196,14 @@ static void test_logs(const charge_t *c, char **log) {
     CHECK(ev_learn_parse(slurp(log[1]), &ln) == 0);   /* one charge is not enough */
     CHECK(ln.sessions[EV_RANGE_COLD] == 1);
 
-    check_learned(log[2], EV_RANGE_MID, &ln);
+    /* without a temperature: kept apart, used only when there is none now */
+    check_learned(log[2], EV_RANGE_NONE, &ln);
+    ev_curve_for_temp(0, 0.0, &ln, DC_MAX_W, w);
+    show("no temp + learned", predict(w, c), c);
+    CHECK(close_to(predict(w, c), c));
+    ev_curve_for_temp(1, 0.0, &ln, DC_MAX_W, w);
+    ev_curve_for_temp(1, 0.0, NULL, DC_MAX_W, start);
+    CHECK(memcmp(w, start, sizeof w) == 0);
 
     CHECK(ev_learn_parse(slurp(log[3]), &ln) == 0);   /* 50 kW charger: says nothing about the car */
     CHECK(ln.limited == 2);
@@ -197,16 +213,32 @@ static void test_logs(const charge_t *c, char **log) {
     printf("50 kW charger: %d sessions left out\n", ln.limited);
 }
 
+/* One charge and a slower one in the same range: the slower one counts. */
+static void test_two_speeds(const char *fast_log, const char *slow_log, const char *both_log) {
+    ev_learned_t fast, slow, both;
+    check_learned(fast_log, EV_RANGE_COLD, &fast);
+    check_learned(slow_log, EV_RANGE_COLD, &slow);
+    check_learned(both_log, EV_RANGE_COLD, &both);
+    for (int i = 6; i <= 8; i++) {
+        CHECK(slow.w[EV_RANGE_COLD][i] < fast.w[EV_RANGE_COLD][i] * 0.9);
+        CHECK(both.w[EV_RANGE_COLD][i] == slow.w[EV_RANGE_COLD][i]);
+    }
+}
+
 int main(int argc, char **argv) {
     charge_t c;
-    if (argc != 2 && argc != 6) {
-        fprintf(stderr, "usage: %s charge.csv [2runs.log 1run.log 2runs-no-temp.log 50kW.log]\n", argv[0]);
+    if (argc != 2 && argc != 8) {
+        fprintf(stderr, "usage: %s charge.csv [2runs.log 1run.log 2runs-no-temp.log 50kW.log "
+                        "2runs-slower.log two-speeds.log]\n", argv[0]);
         return 2;
     }
     if (!load_charge(argv[1], &c)) { fprintf(stderr, "no usable charge in %s\n", argv[1]); return 1; }
     test_start_curves(&c);
     test_json(&c);
-    if (argc == 6) test_logs(&c, argv + 2);
+    if (argc == 8) {
+        test_logs(&c, argv + 2);
+        test_two_speeds(argv[2], argv[6], argv[7]);
+    }
     if (fails) { fprintf(stderr, "%d check(s) failed\n", fails); return 1; }
     printf("charge replay: all checks passed\n");
     return 0;

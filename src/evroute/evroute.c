@@ -18,8 +18,9 @@
  *   charge_curve=auto|cold|warm  charging curve: by outside temperature (default), or forced
  *   charge_learn=1|0  replace parts of the curve with what the car's own DC charges measured (default 1)
  *
- * Reads /tmp/evdata (live values) and, with charge_learn=1, /mnt/ota/modkit/Logs/evcharge.log
- * (DC charge record, written by the HMI's EvChargeRecorder; read once after each 0xA100).
+ * Reads /tmp/evdata (live values) and, with charge_learn=1, /tmp/evcharge (the HMI's copy of the DC
+ * charge record evcharge.log; read after each 0xA100 until a complete one was there). Both are in
+ * RAM: after the start nothing is read from the flash.
  *
  * Log: /mnt/ota/modkit/Logs/evroute-runtime.log (dio_manager runs as user carplay; that folder is
  * world-writable and the ModKit copies it to the card on the next insert, no SSH needed).
@@ -39,7 +40,7 @@
 #ifndef CONF_PATH              /* test_evroute_hook.c has its own paths */
 #define CONF_PATH   "/mnt/app/eso/bin/apps/cluster/evroute.conf"
 #define EVDATA_PATH "/tmp/evdata"
-#define CHARGE_LOG_PATH "/mnt/ota/modkit/Logs/evcharge.log"
+#define CHARGE_LOG_PATH "/tmp/evcharge"
 #define LOG_PATH    "/mnt/ota/modkit/Logs/evroute-runtime.log"  /* not evroute.log: the card is FAT (case-insensitive) and the ModKit writes Logs/EvRoute.log for the mod install */
 #endif
 #define LOG_LIMIT   600        /* lines per dio_manager start */
@@ -193,6 +194,8 @@ static double g_aux_w = EV_AUX_DEFAULT_W;
 static time_t g_last_live;
 static ev_curve_state_t g_curve;
 static ev_learned_t g_learned;
+static ev_unit_t g_unit;               /* miles or km: kept for the life of the process */
+static int g_learn_due;                /* no complete charge record read since the last 0xA100 */
 static char g_temp[16] = "none";       /* outside temperature of the last read, for the log */
 
 /* seconds since /tmp/evdata was last written, -1 if it is not there */
@@ -203,50 +206,74 @@ static long live_age_s(void) {
     return age < 0 ? 0 : age;   /* clock set back: treat as just written */
 }
 
-/* Reads the DC charge record. A missing or unreadable file leaves nothing learned. */
-static void load_learned(void) {
+/* Reads the copy of the DC charge record. Returns 1 when it was complete (last line Z1). If not (not
+ * there yet, or being written), what was learned before stays. */
+static int load_learned(void) {
     static char text[CHARGE_LOG_MAX + 1];
-    memset(&g_learned, 0, sizeof g_learned);
     FILE *f = fopen(CHARGE_LOG_PATH, "r");
-    if (!f) return;
+    if (!f) return 0;
     long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
     int cut = size > CHARGE_LOG_MAX;
-    if (size < 0 || fseek(f, cut ? size - CHARGE_LOG_MAX : 0L, SEEK_SET) != 0) { fclose(f); return; }
+    if (size < 0 || fseek(f, cut ? size - CHARGE_LOG_MAX : 0L, SEEK_SET) != 0) { fclose(f); return 0; }
     size_t n = fread(text, 1, CHARGE_LOG_MAX, f);
     fclose(f);
+    size_t z = n;
+    if (z && text[z - 1] == '\n') z--;
+    if (z && text[z - 1] == '\r') z--;
+    if (z < 2 || text[z - 2] != 'Z' || text[z - 1] != '1' || (z > 2 && text[z - 3] != '\n')) return 0;
     text[n] = 0;
     for (size_t i = 0; i < n; i++) if (!text[i]) text[i] = '\n';   /* left by a power cut */
     const char *start = text;
     if (cut) { start = strchr(text, '\n'); start = start ? start + 1 : text + n; }
     ev_learn_parse(start, &g_learned);
+    return 1;
 }
 
-/* Holds the charging curve, picking it again after a new 0xA100 or a large temperature change. */
-static void update_curve(const ev_live_t *lv) {
-    if (g_repick) { g_repick = 0; g_curve.valid = 0; }
-    if (!g_curve.valid && g_charge_learn) load_learned();
+/* Holds the charging curve, picking it again after a new 0xA100, a large temperature change or a
+ * charge record that came late. dt_s = seconds since the last call. */
+static void update_curve(const ev_live_t *lv, double dt_s) {
+    int picked = 0;
+    if (g_repick) { g_repick = 0; g_curve.valid = 0; g_learn_due = 1; }
     const ev_learned_t *ln = g_charge_learn ? &g_learned : NULL;
-    if (!ev_curve_update(&g_curve, g_charge_mode, lv->has_temp, lv->temp_c, ln, g_veh.dc_max_w)) return;
+    if (ln && g_learn_due && load_learned()) {
+        g_learn_due = 0;
+        if (g_curve.valid) {   /* late: for the held temperature, which may be missing just now */
+            ev_curve_for_temp(g_curve.has_temp, g_curve.temp_c, ln, g_veh.dc_max_w, g_curve.w);
+            picked = 1;
+        }
+    }
+    if (ev_curve_update(&g_curve, g_charge_mode, lv->has_temp, lv->temp_c, ln, g_veh.dc_max_w, dt_s)) picked = 1;
+    if (!picked) return;
     char kw[11 * 5 + 1];
     size_t o = 0;
     for (int i = 0; i < 11 && o < sizeof kw; i++)
         o += (size_t)snprintf(kw + o, sizeof kw - o, " %u", (unsigned)((g_curve.w[i] + 500u) / 1000u));
-    elog("charging curve: mode=%s temp_c=%s sessions cold=%d mid=%d warm=%d limited=%d kW:%s",
+    char temp[16] = "none";    /* the one the curve is for */
+    if (g_curve.has_temp) snprintf(temp, sizeof temp, "%.1f", g_curve.temp_c);
+    elog("charging curve: mode=%s temp_c=%s record=%s sessions cold=%d mid=%d warm=%d no_temp=%d limited=%d kW:%s",
          g_charge_mode == EV_CURVE_COLD ? "cold" : g_charge_mode == EV_CURVE_WARM ? "warm" : "auto",
-         g_temp, ln ? ln->sessions[EV_RANGE_COLD] : 0, ln ? ln->sessions[EV_RANGE_MID] : 0,
-         ln ? ln->sessions[EV_RANGE_WARM] : 0, ln ? ln->limited : 0, kw);
+         temp, !ln ? "off" : g_learn_due ? "incomplete" : "ok", ln ? ln->sessions[EV_RANGE_COLD] : 0, ln ? ln->sessions[EV_RANGE_MID] : 0,
+         ln ? ln->sessions[EV_RANGE_WARM] : 0, ln ? ln->sessions[EV_RANGE_NONE] : 0, ln ? ln->limited : 0, kw);
 }
 
 static int load_live(void) {
     char text[4096];
     ev_live_t lv;
+    /* Time for the curve: also counts reads without usable values. The unit's clock jumps: a step
+     * back counts as 0, one forward as at most a few intervals. */
+    static time_t last_look;
+    static double curve_s;
+    time_t now = time(NULL);
+    double step = last_look ? (double)(now - last_look) : 0, most = (double)EV_LIVE_AGE_INTERVALS * g_interval_s;
+    last_look = now;
+    curve_s += step < 0 ? 0 : step > most ? most : step;
     if (!read_file(EVDATA_PATH, text, sizeof text) || !ev_live_parse(text, &lv)) return -1;
+    ev_live_unit(&g_unit, &lv);
     int applied = ev_live_apply(&lv, &g_st);
     /* (applied & 1): max_wh is this update's energy / SOC; average it (#8). The car's own full
      * energy needs no averaging: start the average over from it, so it goes out at once. */
     if (applied & EV_APPLIED_PACK) g_smooth.max_valid = 0;
     if (applied & 1) g_st.max_wh = ev_smooth_max(&g_smooth, g_st.max_wh, g_st.current_wh);
-    time_t now = time(NULL);
     g_aux_w = ev_smooth_aux(&g_smooth, &lv, g_last_live ? (double)(now - g_last_live) : 0.0);
     g_last_live = now;
     if (ev_consumption_json(g_live_consumption, sizeof g_live_consumption, &lv, g_aux_w))
@@ -254,7 +281,8 @@ static int load_live(void) {
     if (lv.has_temp) snprintf(g_temp, sizeof g_temp, "%.1f", lv.temp_c);
     else snprintf(g_temp, sizeof g_temp, "none");
     if (applied & 1) {
-        update_curve(&lv);
+        update_curve(&lv, curve_s);
+        curve_s = 0;
         uint32_t axis = ev_axis_update(&g_curve, g_st.max_wh);
         if (ev_charging_json(g_live_charging, sizeof g_live_charging, axis, g_curve.w))
             { g_st.charging_json = g_live_charging; applied |= 8; }

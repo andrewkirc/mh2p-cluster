@@ -227,11 +227,25 @@ static int kv_is(const char *text, const char *key, double want) {
     return kv_num(text, key, &d) && d == want;
 }
 
+/* The car's own energy now and when full, kWh. 0: this car never sent energy_range, or nothing valid
+ * now. top is the higher one of two readings that are apart (else = kwh). */
+static int live_pack(const ev_live_t *lv, double *kwh, double *max, double *top) {
+    if (lv->has_pack) {
+        *kwh = *top = lv->pack_kwh; *max = lv->pack_max_kwh;
+        if (lv->has_energy && lv->energy_kwh < lv->pack_kwh - EV_ENERGY_DIFF_KWH) *kwh = lv->energy_kwh;
+        else if (lv->has_energy && lv->energy_kwh > lv->pack_kwh + EV_ENERGY_DIFF_KWH) *top = lv->energy_kwh;
+        return 1;
+    }
+    if (!lv->has_pack_last || !lv->has_energy || lv->pack_last_kwh <= 0) return 0;
+    *kwh = *top = lv->energy_kwh; *max = lv->pack_last_kwh;
+    return 1;
+}
+
 int ev_live_parse(const char *text, ev_live_t *lv) {
     if (!text || !lv) return 0;
     memset(lv, 0, sizeof *lv);
     if (!kv_is(text, "end", 1)) return 0;
-    double d, s;
+    double d, s, kwh, max, top;
     if (kv_num(text, "charge.currentChargeLevel", &d) && d >= 0 && d <= 100) {
         lv->soc_pct = d; lv->has_soc = 1;
     }
@@ -245,16 +259,23 @@ int ev_live_parse(const char *text, ev_live_t *lv) {
         kv_is(text, "energy_range_unit", 0) && d > 0 && s >= 100 && s < 2000 && d <= s * 1.05) {
         lv->pack_kwh = d / 10.0; lv->pack_max_kwh = s / 10.0; lv->has_pack = 1;
     }
+    if (kv(text, "energy_range_max.last")) {   /* without a usable value 0: then only energy_range counts */
+        lv->has_pack_last = 1;
+        if (kv_num(text, "energy_range_max.last", &s) && kv_is(text, "energy_range_unit", 0) && s >= 100 && s < 2000)
+            lv->pack_last_kwh = s / 10.0;
+        if (lv->energy_kwh > lv->pack_last_kwh * 1.05) lv->has_energy = 0;   /* same limit as above */
+    }
     if (kv_num(text, "range_total.currentRangeValue", &d) && kv_is(text, "range_total.currentRangeUnit", 1) &&
         kv_is(text, "range_total.state", 1) && d >= 0 && d < 2000) {
-        lv->range_km = d; lv->has_range = 1;
+        lv->range_raw = d; lv->has_range = 1;
         /* Unit 1 is miles or km, depending on the car. max_range (full battery) is miles, so
-         * range / SOC is about 1 x or 1.61 x of it; 1.27 is halfway. Without it: km, the lower one. */
-        if (lv->has_pack && kv_num(text, "max_range.currentRangeValue", &s) &&
+         * range / SOC is about 1 x or 1.61 x of it. Two energies apart: the SOC is not sure, no ratio. */
+        if (live_pack(lv, &kwh, &max, &top) && kwh == top && kv_num(text, "max_range.currentRangeValue", &s) &&
             kv_is(text, "max_range.currentRangeUnit", 1) && kv_is(text, "max_range.state", 1) &&
-            s > 0 && s < 2000 && d * lv->pack_max_kwh / lv->pack_kwh < s * 1.27)
-            lv->range_km = d * EV_KM_PER_MILE;
+            s > 0 && s < 2000)
+            lv->range_ratio = d * max / kwh / s;
     }
+    ev_live_unit(0, lv);
     /* speed_cons_unit is not a unit: it was 15 on 2026-12-06 and 4 on 2026-12-07 with values on the
      * same scale (probably the drive/efficiency mode). Accept by plausible range instead. */
     {
@@ -292,6 +313,19 @@ int ev_live_parse(const char *text, ev_live_t *lv) {
     return 1;
 }
 
+void ev_live_unit(ev_unit_t *u, ev_live_t *lv) {
+    double kwh, max, top;
+    int unit = u ? u->unit : EV_UNIT_UNKNOWN;
+    if (!lv || !lv->has_range) return;
+    if (lv->range_ratio > 0 && live_pack(lv, &kwh, &max, &top)) {
+        if (kwh >= 0.3 * max) {
+            unit = lv->range_ratio < 1.27 ? EV_UNIT_MILES : EV_UNIT_KM;
+            if (u) u->unit = unit;
+        } else if (unit == EV_UNIT_UNKNOWN && lv->range_ratio < 1.15) unit = EV_UNIT_MILES;
+    }
+    lv->range_km = unit == EV_UNIT_MILES ? lv->range_raw * EV_KM_PER_MILE : lv->range_raw;
+}
+
 double ev_smooth_aux(ev_smooth_t *sm, const ev_live_t *lv, double dt_s) {
     if (!sm) return EV_AUX_DEFAULT_W;
     if (lv && lv->has_aux) {
@@ -316,24 +350,26 @@ uint32_t ev_smooth_max(ev_smooth_t *sm, uint32_t raw_max_wh, uint32_t current_wh
 int ev_live_apply(const ev_live_t *lv, ev_status_t *st) {
     int applied = 0;
     if (!lv || !st) return 0;
-    double soc = lv->has_soc && lv->soc_pct >= 5 ? lv->soc_pct : 0;   /* 0: no full range from it */
-    if (lv->has_pack) {
+    double kwh, full_kwh, top, soc = 0;   /* 0: no full range from it */
+    if (live_pack(lv, &kwh, &full_kwh, &top)) {
         /* The car's own energy and full energy. currentChargeLevel can be an hour old, and
          * energy / old SOC then makes the battery look far too small (max_wh 27.8 kWh sent for a
          * 76 kWh one), so Apple Maps promised much more charge on arrival than there was. */
-        uint32_t cur = (uint32_t)(lv->pack_kwh * 1000.0 + 0.5);
-        uint32_t max = (uint32_t)(lv->pack_max_kwh * 1000.0 + 0.5);
+        uint32_t cur = (uint32_t)(kwh * 1000.0 + 0.5);
+        uint32_t max = (uint32_t)(full_kwh * 1000.0 + 0.5);
         if (max < cur) max = cur;
-        soc = lv->pack_kwh * 100.0 / lv->pack_max_kwh;
+        soc = kwh * 100.0 / full_kwh;
         if (soc > 100) soc = 100;
         st->min_wh = 0; st->current_wh = cur; st->max_wh = max;
         st->soc_e3 = (uint32_t)(soc * 1000.0 + 0.5);
         applied |= 1 | EV_APPLIED_PACK;
         if (soc < 1) soc = 0;   /* whole km / a tiny SOC says nothing */
-    } else if (lv->has_soc && lv->has_energy && lv->soc_pct >= 5) {
+        else if (top > kwh) soc = top < full_kwh ? top * 100.0 / full_kwh : 100;   /* which one is old? the lower full range */
+    } else if (!lv->has_pack_last && lv->has_soc && lv->soc_pct >= 5) {
+        soc = lv->soc_pct;
         uint32_t cur = (uint32_t)(lv->energy_kwh * 1000.0 + 0.5);
         uint32_t max = (uint32_t)(lv->energy_kwh * 100000.0 / lv->soc_pct + 0.5);
-        if (max >= cur && max < 200000) {
+        if (lv->has_energy && max >= cur && max < 200000) {
             st->min_wh = 0; st->current_wh = cur; st->max_wh = max;
             st->soc_e3 = (uint32_t)(lv->soc_pct * 1000.0 + 0.5);
             applied |= 1;
@@ -503,7 +539,7 @@ static int learn_drop_limited(learn_session *s) {
 static int learn_range(const learn_session *s) {
     int sum = 0, n = 0;
     for (int b = 0; b < LEARN_BANDS; b++) if (s->got_t >> b & 1u) { sum += s->t10[b]; n++; }
-    if (!n) return EV_RANGE_MID;
+    if (!n) return EV_RANGE_NONE;
     return sum < (int)(EV_TEMP_COLD_MAX_C * 10) * n ? EV_RANGE_COLD : sum > (int)(EV_TEMP_MID_MAX_C * 10) * n ? EV_RANGE_WARM : EV_RANGE_MID;
 }
 
@@ -512,7 +548,7 @@ static int learn_range(const learn_session *s) {
 int ev_learn_parse(const char *text, ev_learned_t *out) {
     static learn_session all[LEARN_SESSIONS];
     static uint8_t order[LEARN_SESSIONS];
-    uint32_t got[3] = { 0, 0, 0 }, val[3][LEARN_BANDS];
+    uint32_t got[EV_RANGES] = { 0 }, val[EV_RANGES][LEARN_BANDS];
     int n = 0, points = 0;
     if (!out) return 0;
     memset(out, 0, sizeof *out);
@@ -536,7 +572,7 @@ int ev_learn_parse(const char *text, ev_learned_t *out) {
         if (s->got) out->sessions[range[k]]++;
         else range[k] = -1;
     }
-    for (int r = 0; r < 3; r++) for (int b = 0; b < LEARN_BANDS; b++) {
+    for (int r = 0; r < EV_RANGES; r++) for (int b = 0; b < LEARN_BANDS; b++) {
         int m = 0;
         for (int k = 0; k < n && m < LEARN_NEWEST; k++) {
             const learn_session *s = &all[order[k]];
@@ -545,9 +581,10 @@ int ev_learn_parse(const char *text, ev_learned_t *out) {
             for (; i > 0 && top[i - 1] < s->w[b]; i--) top[i] = top[i - 1];
             top[i] = s->w[b];
         }
-        if (m >= EV_LEARN_MIN_SESSIONS) { val[r][b] = top[(m - 1) / 2]; got[r] |= 1u << b; }
+        /* the lower median; without a temperature the slowest: they may be from another season */
+        if (m >= EV_LEARN_MIN_SESSIONS) { val[r][b] = top[r == EV_RANGE_NONE ? m - 1 : m / 2]; got[r] |= 1u << b; }
     }
-    for (int r = 0; r < 3; r++) for (int i = 0; i <= 10; i++) {
+    for (int r = 0; r < EV_RANGES; r++) for (int i = 0; i <= 10; i++) {
         int lo = i == 0 ? 0 : 2 * i - 1, hi = i == 10 ? 19 : 2 * i;   /* the bands beside 10i % */
         if (!(got[r] >> lo & 1u) || !(got[r] >> hi & 1u)) continue;
         out->w[r][i] = (val[r][lo] + val[r][hi] + 1u) / 2u;
@@ -559,21 +596,23 @@ int ev_learn_parse(const char *text, ev_learned_t *out) {
 
 void ev_curve_for_temp(int has_temp, double temp_c, const ev_learned_t *ln, uint32_t dc_max_w,
                        uint32_t out[11]) {
-    int a = EV_RANGE_MID, b = EV_RANGE_MID;     /* between ranges a and b: anchors ta, tb, border */
+    int a = EV_RANGE_NONE, b = EV_RANGE_NONE;   /* between ranges a and b: anchors ta, tb, border */
     double ta = 0, tb = 1, border = 0;
     if (!out) return;
     if (has_temp && temp_c == temp_c) {         /* not nan */
         if (temp_c <= EV_TEMP_COLD_C) a = b = EV_RANGE_COLD;
         else if (temp_c >= EV_TEMP_WARM_C) a = b = EV_RANGE_WARM;
-        else if (temp_c < EV_TEMP_MID_C) { a = EV_RANGE_COLD; ta = EV_TEMP_COLD_C; tb = EV_TEMP_MID_C; border = EV_TEMP_COLD_MAX_C; }
-        else { b = EV_RANGE_WARM; ta = EV_TEMP_MID_C; tb = EV_TEMP_WARM_C; border = EV_TEMP_MID_MAX_C; }
+        else if (temp_c < EV_TEMP_MID_C) { a = EV_RANGE_COLD; b = EV_RANGE_MID; ta = EV_TEMP_COLD_C; tb = EV_TEMP_MID_C; border = EV_TEMP_COLD_MAX_C; }
+        else { a = EV_RANGE_MID; b = EV_RANGE_WARM; ta = EV_TEMP_MID_C; tb = EV_TEMP_WARM_C; border = EV_TEMP_MID_MAX_C; }
     }
     for (int i = 0; i <= 10; i++) {
-        uint32_t w[3];
-        w[EV_RANGE_COLD] = START_COLD[i];
+        uint32_t w[EV_RANGES];
+        w[EV_RANGE_COLD] = w[EV_RANGE_NONE] = START_COLD[i];
         w[EV_RANGE_MID] = (START_COLD[i] + START_WARM[i]) / 2u;
         w[EV_RANGE_WARM] = START_WARM[i];
-        for (int r = 0; ln && r < 3; r++) if (ln->has[r][i]) w[r] = ln->w[r][i];
+        for (int r = 0; ln && r < EV_RANGES; r++) if (ln->has[r][i]) w[r] = ln->w[r][i];
+        /* measured without a temperature, perhaps in summer: may only make it slower */
+        if (w[EV_RANGE_NONE] > START_COLD[i]) w[EV_RANGE_NONE] = START_COLD[i];
         double k = 0;
         if (a != b) {
             int ha = ln && ln->has[a][i], hb = ln && ln->has[b][i];
@@ -586,7 +625,7 @@ void ev_curve_for_temp(int has_temp, double temp_c, const ev_learned_t *ln, uint
 }
 
 int ev_curve_update(ev_curve_state_t *cs, int mode, int has_temp, double temp_c,
-                    const ev_learned_t *ln, uint32_t dc_max_w) {
+                    const ev_learned_t *ln, uint32_t dc_max_w, double dt_s) {
     if (!cs) return 0;
     double step = EV_TEMP_REPICK_C;
     if (mode == EV_CURVE_COLD || mode == EV_CURVE_WARM) {
@@ -594,13 +633,17 @@ int ev_curve_update(ev_curve_state_t *cs, int mode, int has_temp, double temp_c,
         step = 0.1;                         /* a forced curve is taken at once, then never moves */
     }
     if (temp_c != temp_c) has_temp = 0;     /* nan */
-    if (cs->valid) {
-        if (!has_temp) return 0;
+    if (cs->valid && has_temp) {
         double moved = temp_c - cs->temp_c;
+        cs->lost_s = 0;
         if (cs->has_temp && moved < step && moved > -step) return 0;
+    } else if (cs->valid) {
+        if (!cs->has_temp) return 0;
+        if (dt_s > 0) cs->lost_s += dt_s;
+        if (cs->lost_s < EV_TEMP_LOST_S) return 0;
     }
     ev_curve_for_temp(has_temp, temp_c, ln, dc_max_w, cs->w);
-    cs->valid = 1; cs->has_temp = has_temp ? 1 : 0; cs->temp_c = has_temp ? temp_c : 0;
+    cs->valid = 1; cs->lost_s = 0; cs->has_temp = has_temp ? 1 : 0; cs->temp_c = has_temp ? temp_c : 0;
     return 1;
 }
 

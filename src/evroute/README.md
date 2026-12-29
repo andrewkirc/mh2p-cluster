@@ -2,7 +2,7 @@
 
 **Trial, off by default.** Switch it on with `ev_routing=1` in `Mods/ClusterIntegration/settings.txt`, with `Mods/EvRoute` on the card; `ev_routing=0` (or removing the key) takes it off at the next insert. Developed and verified on a 2019 e-tron (US, `MH2p_US_AUG35_P2873`). Plan, evidence and phases: [docs/ev-routing/PLAN.md](../../docs/ev-routing/PLAN.md) (issue numbers there refer to andy83-projects/mh2p-cluster).
 
-`evroute.conf` carries the e-tron 55's values (name, CCS 150 kW, AC 11 kW); other EVs need their own. The live values (SOC, energy, range, the car's consumption model, auxiliary power) come from the car through `EvDataFeed`. The charging curve depends on the outside temperature and is learned from the car's DC charges (see [Charging curve by temperature](#charging-curve-by-temperature)). State of charge and usable energy are the car's own energy and full energy (`updateRDEnergyRange`), not `currentChargeLevel`: that one can stay unsent for an hour (see below), and is only used when the energies are not valid. `0xA101` only goes out once live SOC and range have been read, and stops while `/tmp/evdata` is missing, unreadable or older than 3 × `interval_s` (30 s by default; `EvDataFeed` rewrites it on every change and at least every `interval_s` as a heartbeat; `live_max_age_s` can raise the limit). The static `max_wh`/`soc_e3`/`range_km` values in `evroute.conf` are sent only with the debug switch `test_values=1`.
+`evroute.conf` carries the e-tron 55's values (name, CCS 150 kW, AC 11 kW); other EVs need their own. The live values (SOC, energy, range, the car's consumption model, auxiliary power) come from the car through `EvDataFeed`. The charging curve depends on the outside temperature and is learned from the car's DC charges (see [Charging curve by temperature](#charging-curve-by-temperature)). State of charge and usable energy come from the car's energy readings (see [State of charge](#state-of-charge)). `0xA101` only goes out once live SOC and range have been read, and stops while `/tmp/evdata` is missing, unreadable or older than 3 × `interval_s` (30 s by default; `EvDataFeed` rewrites it on every change and at least every `interval_s` as a heartbeat; `live_max_age_s` can raise the limit). The static `max_wh`/`soc_e3`/`range_km` values in `evroute.conf` are sent only with the debug switch `test_values=1`.
 
 | File | What it is |
 |---|---|
@@ -14,13 +14,13 @@
 | `evroute.conf.example` | Config: `identify=1 status=0` for the phase 2a go/no-go test. |
 | `evroute_charging.json`, `evroute_consumption.json` | Static e-tron 55 contracts (model IDs 12582922/12582921), sent only while there is no live data (`test_values=1`). With live data `evroute.so` builds both itself. The values in these files are rough and unvalidated. |
 
-The `dio_manager` wrapper preloads `evroute.so` last, after `altscreen.so` and `dio_cluster.so`, and only when `evroute.so` and `evroute.conf` are both installed. `modkit/Mods/EvRoute` is a separate ModKit mod: with `ev_routing=1` it copies `evroute.so` (built by `build.sh`), `evroute.conf` and the contracts into `/mnt/app/eso/bin/apps/cluster/`; without it, or with `uninstall.txt` in `Mods/EvRoute/`, it removes exactly those files.
+The `dio_manager` wrapper preloads `evroute.so` last, after `altscreen.so` and `dio_cluster.so`, and only when `evroute.so` and `evroute.conf` are both installed. `modkit/Mods/EvRoute` is a separate ModKit mod: with `ev_routing=1` it copies `evroute.so` (built by `build.sh`), `evroute.conf` and the contracts into `/mnt/app/eso/bin/apps/cluster/`; without it, or with `uninstall.txt` in `Mods/EvRoute/`, it removes exactly those files. Each file is copied next to its target as `<name>.new`, compared with the card (size and line counts) and only then renamed, so an interrupted insert leaves whole files. Uninstalling (`uninstall.txt`) also deletes the charge history in `/mnt/ota/modkit/Logs`; `ev_routing=0` keeps it.
 
 **Reading the result after a drive.** Re-insert the card. `Logs/evroute-runtime.log` shows:
 - `IDENTIFY: N -> M bytes`: the rewrite happened.
 - `IdentificationAccepted` / `IdentificationRejected`: what iOS answered. On a rejection the rejected parameters are logged.
 - `0xA100 StartVehicleStatusUpdates`: **go**. iOS took the e-tron as an EV.
-- `0xA101 sent`: what Apple Maps got, one line a minute. `live=31` means state of charge and `max_wh` come from the car's energy and full energy, `live=15` that they come from `currentChargeLevel`. `max_wh` should stay near the car's usable energy (about 76 kWh on an e-tron 55).
+- `0xA101 sent`: what Apple Maps got, one line a minute. `live=31` means state of charge and `max_wh` come from the car's energy readings, `live=15` that they come from `currentChargeLevel`. `max_wh` should stay near the car's usable energy (about 76 kWh on an e-tron 55).
 
 ## Charging curve by temperature
 
@@ -36,33 +36,48 @@ Apple Maps gets the charge power at 0, 10 .. 100 % state of charge. `evroute.so`
 
 - **Measured:** cold from 55 to 90 % comes from one real DC charge at about 32 °F, which took 33 min (the old fixed 150 kW curve predicted 14 min).
 - **Assumed:** the rest of the cold curve is a guess. The warm curve is based on Audi's 150 kW claim and the owner's summer charging speeds. The mid curve is the mean of the two.
-- Between 0, 10 and 20 °C the power is interpolated. Below 0 and above 20 °C the cold or warm curve holds. Without a temperature the mid curve is used.
-- The curve is held. It is picked again after a new `0xA100` (new CarPlay connection), when a temperature arrives for the first time, or when it has moved by 8 °C.
-- Outside temperature comes from the car through `DSICarKombi` (`outside_temp.value` / `.state` in `/tmp/evdata`). This is not yet confirmed on MH2p. If nothing arrives, the mid curve is used.
+- Between 0, 10 and 20 °C the power is interpolated. Below 0 and above 20 °C the cold or warm curve holds. Without a temperature the cold curve is used: rather too slow than too fast.
+- The curve is held. It is picked again after a new `0xA100` (new CarPlay connection), when a temperature arrives for the first time, when it has moved by 8 °C, or when it has been gone for 10 minutes.
+- Outside temperature comes from the car through `DSICarKombi` (`outside_temp.value` / `.state` in `/tmp/evdata`). This is not yet confirmed on MH2p. If nothing arrives, the cold curve is used.
 - `charge_curve=cold` or `warm` in `evroute.conf` acts as if it were 0 or 20 °C outside. The default is `auto`.
 
-**Learning.** The HMI's `EvChargeRecorder` writes one line to `/mnt/ota/modkit/Logs/evcharge.log` for each 5 % step of a DC charge. AC charges are not recorded. Charging is recorded only while the MMI is on. `evroute.so` reads the file after each new `0xA100`:
+**Learning.** The HMI writes one line to `/mnt/ota/modkit/Logs/evcharge.log` for each 5 % step of a DC charge. AC charges are not recorded. Charging is recorded only while the MMI is on. `evroute.so` does not read that file from the flash. It reads `/tmp/evcharge`, a copy in RAM that `EvDataFeed` keeps, after each new `0xA100`. The copy ends in `Z1`; until a complete one is there, the starting curve (or what was learned before) is used.
 
-- Charges are sorted by temperature: below 5 °C (41 °F) cold, 5 to 15 °C mid (also when there was no temperature), above 15 °C (59 °F) warm.
+- Charges are sorted by temperature: below 5 °C (41 °F) cold, 5 to 15 °C mid, above 15 °C (59 °F) warm. Charges without a temperature are kept apart. They count only while there is no temperature, and then the others do not.
 - Steps where the charger set the limit are left out: 3 or more in a row with flat current (or flat power) below 100 kW. The rest of that charge counts. A charger that holds the car back at 100 kW or more, or a stop with only 2 such steps, is not recognised.
-- A step counts once 2 charges in that range have it. The upper median of the newest 8 is used.
+- A step counts once 2 charges in that range have it. Of the newest 8 the middle one is used, and of two the slower. Without a temperature the slowest of the 8 is used, and only where it is slower than the cold curve: they may come from another season. So a car that never sends a temperature gets slow estimates in summer too; `charge_curve=warm` changes that by hand.
 - A curve point needs the steps on both sides of it (0 % and 100 % need one). Learned points replace the starting curve's points in that range. Where the next range has nothing measured, they hold up to the border (5 or 15 °C), so charges at 4 °C do correct the curve at 4 °C.
-- `charge_learn=0` ignores the file.
+- `charge_learn=0` ignores the history. It is still recorded.
 
 **Lines and files.**
 
-- `charging curve: mode=auto temp_c=0.5 sessions cold=2 mid=0 warm=1 limited=0 kW: ...` in `evroute-runtime.log`: a curve was picked. It shows the usable charges per range, those with charger-limited steps left out, and the 11 values.
+- `charging curve: mode=auto temp_c=0.5 record=ok sessions cold=2 mid=0 warm=1 no_temp=0 limited=0 kW: ...` in `evroute-runtime.log`: a curve was picked. It shows whether the history was read (`record=ok`, `incomplete` or `off`), the usable charges per range, those without a temperature (`no_temp`), those with charger-limited steps left out, and the 11 values.
 - `temp_c=` in the once-a-minute `0xA101 sent` line: the last outside temperature, or `none`.
 - `charge_curve=... unknown, using auto`: a typo in `evroute.conf`.
 - `C1,<session>,<step 0..19>,<avg W>,<seconds>,<temp °C|NA>,<max Wh>,<avg A|NA>,<unix time>` in `evcharge.log`: one step (step k is 5k to 5k+5 %). The last step of a charge is written if no more than 1 point is missing: the car stops at "80 %" with about 79 % by energy.
 - `E1,<session>,<unix time>` in `evcharge.log`: that charge ended.
+- The HMI does all its writes to the unit's flash (`evdata.log`, `evcharge.log`) on one low-priority background thread, so the car's callbacks do not wait for it. If it falls behind, lines are dropped and the count is logged.
+- `evcharge.log` never grows above 64 KB and `evdata.log` never above twice its limit. If it cannot be trimmed, nothing more is stored.
 
-**Reset.** Delete `/mnt/ota/modkit/Logs/evcharge.log` and, if it is there, `evcharge.log.old` on the unit; it applies from the next CarPlay connection. Deleting the copy on the card does not do this. Without a shell, set `charge_learn=0` instead. Each card insert overwrites `evroute.conf`, but the learned data is in `Logs` and stays.
+**Reset.** Delete `/mnt/ota/modkit/Logs/evcharge.log` and, if they are there, `evcharge.log.old` and `.tmp` on the unit, then restart the MMI: the copy in RAM is renewed at start. Deleting the copy on the card does not do this. Without a shell, uninstall EvRoute (`uninstall.txt`; the history is copied to `Logs` on the card first), or set `charge_learn=0`. Each card insert overwrites `evroute.conf`, but the history is in `Logs` and stays.
 
-**Rebuilding the HMI classes.** `modkit/build_ev_feed.sh` rebuilds just `EvDataFeed` and `EvChargeRecorder`, without the unit's stock classes.
+**Rebuilding the HMI classes.** `modkit/build_ev_feed.sh` rebuilds just the EV feed classes (`Ev*`), without the unit's stock classes.
+
+## State of charge
+
+State of charge is the energy in the battery / the energy when full, taken from two readings:
+
+| Readings that are valid | Used |
+|---|---|
+| `energy_range` and `residual_energy` | `energy_range`; if they are more than 2 kWh apart, the lower one (one of them is old) |
+| only `energy_range` | that |
+| only `residual_energy` | that, with the last valid full energy |
+| neither | nothing: no `0xA101` goes out |
+
+`currentChargeLevel` is only for cars that never send `energy_range`. When a reading becomes invalid or its service goes, `EvDataFeed` marks it so, and an old value is not sent as current.
 
 ## Notes from drives
 
 **Why not `currentChargeLevel`.** On a US e-tron 55 (P2711, beta 7, 2026-12-25) it stayed at 80 for 67 minutes of driving, then at 25 for 22 minutes. Each new value came within two seconds of the car's charging profiles and timers being read, so probably when its Charging screen was opened. `max_wh` was energy / charge level, so it shrank to 27.8 kWh, and its average needed about five minutes to recover after a new value. Apple Maps showed 15 % on arrival 3 miles before the car arrived with 7 %. `updateRDEnergyRange` kept coming all the way, and energy / full energy was within 1.3 points of every charge level that was new. That drive replayed through the old and the new code gives 15 % and 8 % at that point.
 
-**Range in miles or km.** `currentRangeUnit` is 1 on both US cars seen so far, but the range is miles on one (P2711) and km on the other (P2873). Taken as km on the first, Apple Maps got 39 km for 39 miles. The car's range with a full battery (`updateRDMaxRange1`) is miles on both, so range / state of charge against it tells them apart.
+**Range in miles or km.** `currentRangeUnit` is 1 on both US cars seen so far, but the range is miles on one (P2711) and km on the other (P2873). Taken as km on the first, Apple Maps got 39 km for 39 miles. The car's range with a full battery (`updateRDMaxRange1`) is miles on both, so range / state of charge against it tells them apart: from 30 % state of charge up, below 1.27 is miles, else km, and that is remembered while CarPlay's process runs. With less charge the remembered unit counts; if there is none, below 1.15 is miles, else km. In a case that is not clear and with nothing remembered, km is taken, which gives the lower range. On the miles car the ratio was 0.90 to 1.045 in 129 readings.

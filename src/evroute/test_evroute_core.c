@@ -304,8 +304,9 @@ static void test_range_unit(void) {
         { "202.0", "762.0", 39, 155, 4, 39, 147 },   /* no valid max_range: km, never too much */
     };
     for (size_t i = 0; i < sizeof R / sizeof *R; i++) {
-        char p[1024];
-        pack_text(p, sizeof p, 50, R[i].e, R[i].m, 1, 0, "20.0", R[i].range);
+        char p[1024], kwh[16];
+        snprintf(kwh, sizeof kwh, "%.2f", atof(R[i].e) / 10);
+        pack_text(p, sizeof p, 50, R[i].e, R[i].m, 1, 0, kwh, R[i].range);
         snprintf(t, sizeof t, MAX, R[i].max, R[i].state, p);
         CHECK(ev_live_parse(t, &lv) == 1 && ev_live_apply(&lv, &st) == (3 | EV_APPLIED_PACK));
         if (st.range_km != R[i].km || st.full_range_km != R[i].full)
@@ -313,6 +314,154 @@ static void test_range_unit(void) {
         CHECK(st.range_km == R[i].km && st.full_range_km == R[i].full);
         CHECK(st.low_range_warning == (R[i].km < 40));
     }
+}
+
+/* /tmp/evdata of a car that sends energy_range: soc is the old currentChargeLevel */
+typedef struct {
+    int soc; double e10, m10, last10; int state;   /* energy_range in 0.1 kWh; last10 0 = key not there */
+    double kwh; int kstate;                        /* residual_energy */
+    int range, max;                                /* max 0 = max_range not valid */
+} snap;
+static int snap_parse(const snap *p, ev_live_t *lv) {
+    char t[1200], last[64] = "";
+    if (p->last10 != 0) snprintf(last, sizeof last, "energy_range_max.last=%.1f\n", p->last10);
+    snprintf(t, sizeof t, "charge.currentChargeLevel=%d\nenergy_range.state=%d\nenergy_range.value=%.1f\n%s"
+             "energy_range_max.state=%d\nenergy_range_max.value=%.1f\nenergy_range_unit=0\n"
+             "max_range.currentRangeUnit=1\nmax_range.currentRangeValue=%d\nmax_range.state=%d\n"
+             "range_total.currentRangeUnit=1\nrange_total.currentRangeValue=%d\nrange_total.state=1\n"
+             "residual_energy.state=%d\nresidual_energy.unit=1\nresidual_energy.value=%.2f\nend=1\n",
+             p->soc, p->state, p->e10, last, p->state, p->m10, p->max, p->max > 0, p->range, p->kstate, p->kwh);
+    return ev_live_parse(t, lv);
+}
+
+static void test_energy_order(void) {
+    static const struct { snap s; int applied; uint32_t soc, cur, max; int full; } E[] = {
+        /* both valid and together: energy_range */
+        { { 80, 202, 762, 762, 1, 20.15, 1, 39, 0 }, 19, 26509, 20200, 76200, 147 },
+        { { 80, 202, 762, 762, 1, 18.25, 1, 39, 0 }, 19, 26509, 20200, 76200, 147 },
+        { { 80, 202, 762, 762, 1, 22.15, 1, 39, 0 }, 19, 26509, 20200, 76200, 147 },
+        /* apart: the lower one, driving (energy_range old) and charging (residual_energy old), and
+         * the full range that is lower */
+        { { 80, 610, 762, 762, 1, 15.24, 1, 60, 0 }, 19, 20000, 15240, 76200, 75 },
+        { { 80, 152.4, 762, 762, 1, 60.96, 1, 60, 0 }, 19, 20000, 15240, 76200, 75 },
+        { { 80, 152.4, 762, 762, 1, 80.0, 1, 60, 0 }, 19, 20000, 15240, 76200, 60 },
+        /* one of them */
+        { { 80, 202, 762, 762, 1, 60.0, 0, 39, 0 }, 19, 26509, 20200, 76200, 147 },
+        { { 80, 610, 762, 762, 0, 15.24, 1, 60, 0 }, 19, 20000, 15240, 76200, 300 },   /* reviewers' case */
+        /* last known full energy a little too low: 100 %, never more */
+        { { 80, 700, 732.5, 732.5, 0, 76.05, 1, 180, 0 }, 19, 100000, 76050, 76050, 180 },
+        /* far too low, or not usable: residual_energy says nothing then */
+        { { 80, 700, 732.5, 732.5, 0, 77.0, 1, 180, 0 }, 2, 0, 0, 0, 0 },
+        { { 80, 202, 762, 76.2, 0, 20.15, 1, 39, 0 }, 2, 0, 0, 0, 0 },
+        { { 80, 202, 762, 76.2, 0, 5.0, 1, 10, 0 }, 2, 0, 0, 0, 0 },
+        { { 80, 202, 762, 3276.75, 0, 20.15, 1, 39, 0 }, 2, 0, 0, 0, 0 },
+        { { 80, 202, 762, 76.2, 1, 20.15, 1, 39, 0 }, 19, 26509, 20200, 76200, 147 },
+        /* neither: nothing, and never the charge level */
+        { { 80, 610, 762, 762, 0, 60.96, 0, 240, 0 }, 2, 0, 0, 0, 0 },
+        /* energy_range never came: residual_energy / charge level as before */
+        { { 26, 202, 762, 0, 0, 20.15, 1, 39, 0 }, 3, 26000, 20150, 77500, 150 },
+        { { 26, 202, 762, 0, 0, 20.15, 0, 39, 0 }, 2, 0, 0, 0, 150 },
+        { { 4, 202, 762, 0, 0, 20.15, 1, 39, 0 }, 2, 0, 0, 0, 0 },
+    };
+    ev_live_t lv;
+    for (size_t i = 0; i < sizeof E / sizeof *E; i++) {
+        ev_status_t st = { 0, 0, 0, 0, 0, 0, 0, "{}", "{}" };
+        CHECK(snap_parse(&E[i].s, &lv) == 1);
+        int a = ev_live_apply(&lv, &st);
+        int ok = a == E[i].applied && st.soc_e3 == E[i].soc && st.current_wh == E[i].cur && st.max_wh == E[i].max &&
+                 st.full_range_km == E[i].full;
+        if (!ok) fprintf(stderr, "case %d: applied %d soc %u cur %u max %u full %u\n", (int)i, a, st.soc_e3, st.current_wh, st.max_wh, st.full_range_km);
+        CHECK(ok);
+        CHECK(ev_status_ready(a, 5, 30, 0) == ((E[i].applied & 1) != 0));
+    }
+    /* another unit: the last value is not in 0.1 kWh either */
+    CHECK(ev_live_parse("energy_range_max.last=762.0\nenergy_range_unit=1\nresidual_energy.state=1\n"
+                        "residual_energy.unit=1\nresidual_energy.value=20.0\ncharge.currentChargeLevel=80\nend=1\n", &lv) == 1);
+    ev_status_t st = { 0, 0, 0, 0, 0, 0, 0, "{}", "{}" };
+    CHECK(lv.has_pack_last && ev_live_apply(&lv, &st) == 0);
+}
+
+static double unit_km(ev_unit_t *u, double kwh, int range, int max) {
+    snap p = { 80, kwh * 10, 760, 760, 1, kwh, 1, range, max };
+    ev_live_t lv;
+    CHECK(snap_parse(&p, &lv) == 1);
+    ev_live_unit(u, &lv);
+    return lv.range_km;
+}
+#define NEAR(a, b) ((a) - (b) < 0.01 && (b) - (a) < 0.01)
+
+static void test_unit_memory(void) {
+    static const double MI = EV_KM_PER_MILE;
+    ev_unit_t u;
+    ev_live_t lv;
+
+    /* reviewers' case: km car, 10 %, 25 km left. Not 40, nothing remembered or km remembered */
+    snap low = { 80, 76, 760, 760, 1, 7.6, 1, 25, 200 };
+    for (int first = EV_UNIT_UNKNOWN; first <= EV_UNIT_KM; first++) {
+        ev_status_t st = { 0, 0, 0, 0, 0, 0, 0, "{}", "{}" };
+        u.unit = first;
+        CHECK(snap_parse(&low, &lv) == 1 && lv.range_km == 25 && lv.range_raw == 25 && NEAR(lv.range_ratio, 1.25));
+        ev_live_unit(&u, &lv);
+        CHECK(u.unit == first && ev_live_apply(&lv, &st) == 19 && st.range_km == 25 && st.low_range_warning == 1 && st.full_range_km == 250);
+    }
+    u.unit = EV_UNIT_MILES;                                   /* a miles car: remembered */
+    ev_live_unit(&u, &lv); CHECK(NEAR(lv.range_km, 25 * MI) && u.unit == EV_UNIT_MILES);
+    ev_live_unit(0, &lv);  CHECK(lv.range_km == 25);          /* from range_raw each time */
+
+    /* the miles car: 0.90 .. 1.045 at any battery level, nothing or miles remembered. From 30 % on it
+     * is remembered and puts a wrong memory right; below, km that is remembered stays. */
+    for (int pct = 2; pct <= 100; pct++) for (int r = 900; r <= 1045; r += 5) for (int m = 0; m <= 2; m++) {
+        memset(&lv, 0, sizeof lv);
+        lv.has_pack = lv.has_range = 1; lv.pack_max_kwh = 76; lv.pack_kwh = 0.76 * pct;
+        lv.range_ratio = r / 1000.0; lv.range_raw = 155.0 * pct / 100 * lv.range_ratio;
+        u.unit = m; ev_live_unit(&u, &lv);
+        int sure = lv.pack_kwh >= 0.3 * 76;
+        if (!sure && m == EV_UNIT_KM) CHECK(u.unit == m && lv.range_km == lv.range_raw);
+        else CHECK(u.unit == (sure ? EV_UNIT_MILES : m) && NEAR(lv.range_km, lv.range_raw * MI));
+    }
+
+    /* limits: 1.15 below 30 % with nothing remembered, 1.27 from 30 % on (22.8 of 76 kWh) */
+    u.unit = 0; CHECK(NEAR(unit_km(&u, 7.6, 1149, 10000), 1149) && u.unit == 0);   /* max_range implausible */
+    u.unit = 0; CHECK(NEAR(unit_km(&u, 76, 1149, 1000), 1149 * MI) && u.unit == EV_UNIT_MILES);
+    u.unit = 0; CHECK(NEAR(unit_km(&u, 7.6, 114, 1000), 114 * MI) && u.unit == EV_UNIT_UNKNOWN);
+    u.unit = 0; CHECK(unit_km(&u, 7.6, 116, 1000) == 116 && u.unit == EV_UNIT_UNKNOWN);
+    u.unit = 0; CHECK(NEAR(unit_km(&u, 22.8, 380, 1000), 380 * MI) && u.unit == EV_UNIT_MILES);   /* 1.267 */
+    u.unit = 0; CHECK(unit_km(&u, 22.8, 382, 1000) == 382 && u.unit == EV_UNIT_KM);               /* 1.273 */
+    u.unit = 0; CHECK(unit_km(&u, 22.7, 360, 1000) == 360 && u.unit == EV_UNIT_UNKNOWN);          /* 29.9 % */
+    u.unit = EV_UNIT_MILES; CHECK(NEAR(unit_km(&u, 22.7, 482, 1000), 482 * MI) && u.unit == EV_UNIT_MILES);
+
+    /* a drive in the km car: known at 60 %, then down to where one reading says nothing */
+    u.unit = 0;
+    CHECK(unit_km(&u, 45.6, 190, 200) == 190 && u.unit == EV_UNIT_KM);
+    CHECK(unit_km(&u, 19.0, 60, 200) == 60 && u.unit == EV_UNIT_KM);
+    CHECK(unit_km(&u, 7.6, 25, 200) == 25 && u.unit == EV_UNIT_KM);
+    CHECK(unit_km(&u, 7.6, 22, 200) == 22 && u.unit == EV_UNIT_KM);        /* 1.10, like a miles car */
+    CHECK(unit_km(&u, 7.6, 0, 200) == 0 && u.unit == EV_UNIT_KM);          /* 0 left is no ratio */
+    /* and in the miles car, with max_range gone in between */
+    u.unit = 0;
+    CHECK(NEAR(unit_km(&u, 45.6, 92, 155), 92 * MI) && u.unit == EV_UNIT_MILES);
+    CHECK(NEAR(unit_km(&u, 7.6, 15, 0), 15 * MI) && u.unit == EV_UNIT_MILES);
+    /* a wrong memory is put right by a clear reading */
+    CHECK(unit_km(&u, 45.6, 190, 200) == 190 && u.unit == EV_UNIT_KM);
+
+    /* two energies apart: which SOC is right is not known, so no ratio. An old 80 % would have made
+     * the km car's 64 km (20 %) look like miles. */
+    snap apart = { 80, 608, 760, 760, 1, 15.2, 1, 64, 200 };
+    u.unit = 0;
+    CHECK(snap_parse(&apart, &lv) == 1 && lv.range_ratio == 0);
+    ev_live_unit(&u, &lv); CHECK(lv.range_km == 64 && u.unit == EV_UNIT_UNKNOWN);
+    /* only residual_energy: a ratio from it and the last full energy */
+    snap res = { 80, 608, 760, 760, 0, 38, 1, 100, 200 };
+    CHECK(snap_parse(&res, &lv) == 1 && NEAR(lv.range_ratio, 1.0) && NEAR(lv.range_km, 100 * MI));
+    /* cars that never send energy_range: km as before, whatever max_range says */
+    snap old = { 50, 608, 760, 0, 0, 38, 1, 100, 200 };
+    u.unit = 0;
+    CHECK(snap_parse(&old, &lv) == 1 && lv.range_ratio == 0);
+    ev_live_unit(&u, &lv); CHECK(lv.range_km == 100 && u.unit == EV_UNIT_UNKNOWN);
+    /* no range at all: nothing is touched */
+    memset(&lv, 0, sizeof lv); lv.range_ratio = 1; lv.has_pack = 1; lv.pack_kwh = lv.pack_max_kwh = 76;
+    ev_live_unit(&u, &lv); CHECK(u.unit == EV_UNIT_UNKNOWN && lv.range_km == 0);
+    ev_live_unit(&u, 0);
 }
 
 static void test_status_ready(void) {
@@ -384,8 +533,9 @@ static void test_curve_temp(void) {
     ev_curve_for_temp(1, 10, 0, 150000, w);    CHECK(same(w, MID));
     ev_curve_for_temp(1, 20, 0, 150000, w);    CHECK(same(w, WARM));
     ev_curve_for_temp(1, 45, 0, 150000, w);    CHECK(same(w, WARM));
-    ev_curve_for_temp(0, 0, 0, 150000, w);     CHECK(same(w, MID));    /* no temperature */
-    ev_curve_for_temp(1, NAN, 0, 150000, w);   CHECK(same(w, MID));
+    ev_curve_for_temp(0, 0, 0, 150000, w);     CHECK(same(w, COLD));   /* no temperature */
+    ev_curve_for_temp(0, 30, 0, 150000, w);    CHECK(same(w, COLD));
+    ev_curve_for_temp(1, NAN, 0, 150000, w);   CHECK(same(w, COLD));
     ev_curve_for_temp(1, INFINITY, 0, 150000, w);  CHECK(same(w, WARM));
     ev_curve_for_temp(1, 5, 0, 150000, w);     /* halfway cold and mid */
     CHECK(w[0] == 70000 && w[1] == 82500 && w[6] == 89250 && w[10] == 23750);
@@ -404,32 +554,59 @@ static void test_curve_temp(void) {
 static void test_curve_update(void) {
     ev_curve_state_t cs;
     memset(&cs, 0, sizeof cs);
-    CHECK(ev_curve_update(0, EV_CURVE_AUTO, 1, 0, 0, 150000) == 0);
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 0, 0, 0, 150000) == 1);     /* first pick, no temperature */
-    CHECK(cs.valid && !cs.has_temp && same(cs.w, MID));
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 0, 0, 0, 150000) == 0);
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, NAN, 0, 150000) == 0);
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 0, 0, 150000) == 1);     /* it arrives: at once */
+    CHECK(ev_curve_update(0, EV_CURVE_AUTO, 1, 0, 0, 150000, 10) == 0);
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 0, 0, 0, 150000, 10) == 1);     /* first pick, no temperature */
+    CHECK(cs.valid && !cs.has_temp && same(cs.w, COLD));
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 0, 0, 0, 150000, 10) == 0);
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, NAN, 0, 150000, 10) == 0);
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 0, 0, 150000, 10) == 1);     /* it arrives: at once */
     CHECK(cs.has_temp && cs.temp_c == 0 && same(cs.w, COLD));
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 0, 0, 0, 150000) == 0 && same(cs.w, COLD));   /* goes away */
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 7.9, 0, 150000) == 0 && same(cs.w, COLD) && cs.temp_c == 0);
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, -7.9, 0, 150000) == 0);
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 8, 0, 150000) == 1 && cs.temp_c == 8 && !same(cs.w, COLD));
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 0.1, 0, 150000) == 0);   /* counted from the last pick */
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 0, 0, 150000) == 1 && same(cs.w, COLD));
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 0, 0, 0, 150000, 10) == 0 && same(cs.w, COLD));   /* goes away */
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 7.9, 0, 150000, 10) == 0 && same(cs.w, COLD) && cs.temp_c == 0);
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, -7.9, 0, 150000, 10) == 0);
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 8, 0, 150000, 10) == 1 && cs.temp_c == 8 && !same(cs.w, COLD));
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 0.1, 0, 150000, 10) == 0);   /* counted from the last pick */
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 0, 0, 150000, 10) == 1 && same(cs.w, COLD));
     /* new connection: again, also with the same temperature */
     cs.valid = 0;
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 3, 0, 150000) == 1 && cs.temp_c == 3);
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 3, 0, 150000, 10) == 1 && cs.temp_c == 3);
     cs.valid = 0;
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 0, 3, 0, 150000) == 1 && !cs.has_temp && same(cs.w, MID));
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 0, 3, 0, 150000, 10) == 1 && !cs.has_temp && same(cs.w, COLD));
 
     /* forced: the temperature outside does not matter */
     memset(&cs, 0, sizeof cs);
-    CHECK(ev_curve_update(&cs, EV_CURVE_COLD, 1, 30, 0, 150000) == 1 && same(cs.w, COLD));
-    CHECK(ev_curve_update(&cs, EV_CURVE_COLD, 1, 10, 0, 150000) == 0);
-    CHECK(ev_curve_update(&cs, EV_CURVE_COLD, 0, 0, 0, 150000) == 0);
-    CHECK(ev_curve_update(&cs, EV_CURVE_WARM, 0, 0, 0, 150000) == 1 && same(cs.w, WARM));
-    CHECK(ev_curve_update(&cs, EV_CURVE_WARM, 1, -20, 0, 150000) == 0 && same(cs.w, WARM));
+    CHECK(ev_curve_update(&cs, EV_CURVE_COLD, 1, 30, 0, 150000, 10) == 1 && same(cs.w, COLD));
+    CHECK(ev_curve_update(&cs, EV_CURVE_COLD, 1, 10, 0, 150000, 10) == 0);
+    CHECK(ev_curve_update(&cs, EV_CURVE_COLD, 0, 0, 0, 150000, 10) == 0);
+    CHECK(ev_curve_update(&cs, EV_CURVE_WARM, 0, 0, 0, 150000, 10) == 1 && same(cs.w, WARM));
+    CHECK(ev_curve_update(&cs, EV_CURVE_WARM, 1, -20, 0, 150000, 10) == 0 && same(cs.w, WARM));
+}
+
+/* a temperature that is gone */
+static void test_curve_temp_lost(void) {
+    ev_curve_state_t cs;
+    ev_learned_t ln;
+    memset(&cs, 0, sizeof cs); memset(&ln, 0, sizeof ln);
+    ln.has[EV_RANGE_NONE][3] = 1; ln.w[EV_RANGE_NONE][3] = 41000;
+#define UPD(has, t, dt) ev_curve_update(&cs, EV_CURVE_AUTO, has, t, &ln, 150000, dt)
+    CHECK(UPD(1, 20, 0) == 1 && same(cs.w, WARM));
+    for (int i = 0; i < 59; i++) CHECK(UPD(0, 0, 10) == 0 && same(cs.w, WARM));
+    CHECK(UPD(1, 20, 10) == 0);                          /* back in time: counted from the start again */
+    for (int i = 0; i < 59; i++) CHECK(UPD(0, 0, 10) == 0 && same(cs.w, WARM));
+    CHECK(UPD(0, 0, -100000) == 0 && UPD(0, 0, NAN) == 0 && cs.lost_s == 590);
+    CHECK(UPD(0, 0, 10) == 1 && !cs.has_temp && cs.w[3] == 41000 && cs.w[2] == 60000 && cs.w[10] == 15000);
+    CHECK(UPD(0, 0, 10000) == 0);                        /* once */
+    CHECK(UPD(1, 20, 10) == 1 && same(cs.w, WARM));      /* back later: at once */
+    CHECK(UPD(0, 0, 590) == 0 && UPD(1, 30, 10) == 1);   /* a new pick starts the time again too */
+    CHECK(UPD(0, 0, 590) == 0);
+    cs.valid = 0;                                        /* new connection without it: no waiting */
+    CHECK(UPD(0, 0, 10) == 1 && !cs.has_temp && cs.w[3] == 41000);
+    cs.valid = 0; CHECK(UPD(1, 20, 10) == 1);            /* nothing left of the earlier wait */
+    CHECK(UPD(0, 0, 590) == 0);
+#undef UPD
+    memset(&cs, 0, sizeof cs);                           /* a forced curve needs no temperature */
+    CHECK(ev_curve_update(&cs, EV_CURVE_WARM, 0, 0, &ln, 150000, 0) == 1);
+    CHECK(ev_curve_update(&cs, EV_CURVE_WARM, 0, 0, &ln, 150000, 10000) == 0 && same(cs.w, WARM));
 }
 
 static void test_axis(void) {
@@ -497,7 +674,7 @@ static void test_learn(void) {
     real_cold(2, 1);
     CHECK(ev_learn_parse(L.t, &ln) == 3 && ln.sessions[EV_RANGE_COLD] == 2 && ln.limited == 0);
     /* bands 11 to 16 give 60, 70 and 80 %; 50 % would also need bands 9 and 10 */
-    CHECK(!ln.has[0][5] && ln.has[0][6] && ln.has[0][7] && ln.has[0][8] && !ln.has[0][9]);
+    CHECK(!ln.has[EV_RANGE_NONE][6] && !ln.has[0][5] && ln.has[0][6] && ln.has[0][7] && ln.has[0][8] && !ln.has[0][9]);
     CHECK(ln.w[0][6] == 67565 && ln.w[0][7] == 62985 && ln.w[0][8] == 43090);
     ev_curve_for_temp(1, 0, &ln, 150000, w);
     CHECK(w[5] == 60000 && w[6] == 67565 && w[7] == 62985 && w[8] == 43090 && w[9] == 29000);
@@ -511,7 +688,7 @@ static void test_learn(void) {
     CHECK(w[6] == 88533 && w[8] == 59795);
     ev_curve_for_temp(1, 10, &ln, 150000, w); CHECK(same(w, MID));
     ev_curve_for_temp(1, 20, &ln, 150000, w); CHECK(same(w, WARM));
-    ev_curve_for_temp(0, 0, &ln, 150000, w);  CHECK(same(w, MID));
+    ev_curve_for_temp(0, 0, &ln, 150000, w);  CHECK(same(w, COLD));   /* not from the cold range's charges */
 
     /* the ends: 0 % is band 0 alone, 100 % is band 19 alone; a full charge gives all 11 points */
     reset(); for (int s = 1; s <= 2; s++) { c1(s, 0, 50000, "20", "NA"); c1(s, 19, 12000, "20", "NA"); }
@@ -529,8 +706,8 @@ static void pair(int ses, int w, const char *temp) { c1(ses, 5, w, temp, "NA"); 
 
 static void test_learn_median(void) {
     static const struct { int n, w[5]; uint32_t want; } M[] = {
-        { 2, { 60000, 100000 }, 100000 }, { 2, { 100000, 60000 }, 100000 },
-        { 3, { 60000, 100000, 80000 }, 80000 }, { 4, { 70000, 60000, 100000, 80000 }, 80000 },
+        { 2, { 60000, 100000 }, 60000 }, { 2, { 100000, 60000 }, 60000 },
+        { 3, { 60000, 100000, 80000 }, 80000 }, { 4, { 70000, 60000, 100000, 80000 }, 70000 },
         { 5, { 50000, 90000, 60000, 80000, 70000 }, 70000 }, { 3, { 70000, 70000, 40000 }, 70000 } };
     ev_learned_t ln;
     for (size_t i = 0; i < sizeof M / sizeof *M; i++) {
@@ -542,13 +719,13 @@ static void test_learn_median(void) {
     reset();
     for (int k = 0; k < 6; k++) pair(900 + k, 140000, "20");
     for (int k = 0; k < 8; k++) pair(3 * k, 50000 + 1000 * k, "20");
-    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[2][3] == 54000 && ln.sessions[2] == 14);
+    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[2][3] == 53000 && ln.sessions[2] == 14);
     reset();   /* and all 8 of them do */
     for (int k = 0; k < 8; k++) pair(k + 1, 57000 - 1000 * k, "20");
-    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[2][3] == 54000);
+    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[2][3] == 53000);
     /* the newest 8 of the range: sessions of other ranges in between do not push them out */
     for (int k = 0; k < 20; k++) pair(1000 + k, 65000, "0");
-    CHECK(ev_learn_parse(L.t, &ln) == 2 && ln.w[2][3] == 54000 && ln.w[0][3] == 65000 && ln.sessions[0] == 20);
+    CHECK(ev_learn_parse(L.t, &ln) == 2 && ln.w[2][3] == 53000 && ln.w[0][3] == 65000 && ln.sessions[0] == 20);
 
     /* a band that comes twice: the later line, with its temperature; still one session */
     reset(); c1(1, 5, 90000, "20", "NA"); pair(1, 40000, "0");
@@ -557,10 +734,40 @@ static void test_learn_median(void) {
     CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[0][3] == 40000);
     /* a later line without a temperature or current takes the earlier ones away too */
     reset(); c1(1, 5, 40000, "0", "125"); c1(1, 5, 40000, "NA", "NA");
-    CHECK(ev_learn_parse(L.t, &ln) == 0 && ln.sessions[0] == 0 && ln.sessions[1] == 1);
+    CHECK(ev_learn_parse(L.t, &ln) == 0 && ln.sessions[0] == 0 && ln.sessions[EV_RANGE_NONE] == 1);
     /* the lines of a session apart from each other: still one session */
     reset(); c1(1, 5, 50000, "0", "NA"); c1(2, 5, 60000, "0", "NA"); c1(1, 6, 50000, "0", "NA"); c1(2, 6, 60000, "0", "NA");
-    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[0][3] == 60000 && ln.sessions[0] == 2);
+    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[0][3] == 50000 && ln.sessions[0] == 2);
+}
+
+/* sessions without a temperature: the slowest of the newest 8, and only when there is none now */
+static void test_learn_no_temp(void) {
+    ev_learned_t ln;
+    uint32_t w[11];
+    reset(); pair(1, 80000, "NA");
+    CHECK(ev_learn_parse(L.t, &ln) == 0 && ln.sessions[EV_RANGE_NONE] == 1);
+    pair(2, 50000, "NA"); pair(3, 90000, "NA");
+    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[EV_RANGE_NONE][3] == 50000 && ln.sessions[EV_RANGE_NONE] == 3);
+    CHECK(ln.sessions[0] == 0 && ln.sessions[1] == 0 && ln.sessions[2] == 0);
+    ev_curve_for_temp(0, 0, &ln, 150000, w); CHECK(w[2] == 60000 && w[3] == 50000 && w[4] == 60000);
+    ev_curve_for_temp(1, 0, &ln, 150000, w); CHECK(same(w, COLD));
+    ev_curve_for_temp(1, 10, &ln, 150000, w); CHECK(same(w, MID));
+    ev_curve_for_temp(1, 20, &ln, 150000, w); CHECK(same(w, WARM));
+    /* one of each never makes two; and the other ranges do not reach the curve without one */
+    reset(); pair(1, 80000, "NA"); pair(2, 80000, "10");
+    CHECK(ev_learn_parse(L.t, &ln) == 0);
+    pair(3, 80000, "10"); pair(4, 80000, "0"); pair(5, 80000, "0"); pair(6, 80000, "20"); pair(7, 80000, "20");
+    CHECK(ev_learn_parse(L.t, &ln) == 3 && !ln.has[EV_RANGE_NONE][3]);
+    ev_curve_for_temp(0, 0, &ln, 150000, w); CHECK(same(w, COLD));
+    /* the slowest one is forgotten after 8 newer ones */
+    reset(); pair(1, 40000, "NA");
+    for (int k = 0; k < 7; k++) pair(k + 2, 60000 + 1000 * k, "NA");
+    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[EV_RANGE_NONE][3] == 40000);
+    pair(9, 90000, "NA");
+    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[EV_RANGE_NONE][3] == 60000);
+    /* the last line of the copy is no charge */
+    L.n += (size_t)snprintf(L.t + L.n, sizeof L.t - L.n, "Z1\n");
+    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[EV_RANGE_NONE][3] == 60000 && ln.sessions[EV_RANGE_NONE] == 9);
 }
 
 /* measured points beside unmeasured and beside measured ones, over the whole temperature range */
@@ -596,7 +803,7 @@ static void test_learn_borders(void) {
 
 static void test_learn_range(void) {
     static const struct { const char *t; int range; } R[] = {
-        { "-20.0", 0 }, { "4.9", 0 }, { "5.0", 1 }, { "15.0", 1 }, { "15.1", 2 }, { "35", 2 }, { "NA", 1 }, { "99.0", 1 } };
+        { "-20.0", 0 }, { "4.9", 0 }, { "5.0", 1 }, { "15.0", 1 }, { "15.1", 2 }, { "35", 2 }, { "NA", EV_RANGE_NONE }, { "99.0", EV_RANGE_NONE } };
     ev_learned_t ln;
     for (size_t i = 0; i < sizeof R / sizeof *R; i++) {
         reset(); pair(1, 70000, R[i].t); pair(2, 70000, R[i].t);
@@ -696,8 +903,8 @@ static void test_learn_damaged(void) {
             L.n += (size_t)snprintf(L.t + L.n, sizeof L.t - L.n, "\n");
         }
         int n = ev_learn_parse(L.t, &ln);
-        if (n || ln.sessions[0] || ln.sessions[1] || ln.sessions[2]) fprintf(stderr, "line: %s\n", BAD[i]);
-        CHECK(n == 0 && ln.sessions[0] == 0 && ln.sessions[1] == 0 && ln.sessions[2] == 0 && ln.limited == 0);
+        if (n || ln.sessions[0] || ln.sessions[1] || ln.sessions[2] || ln.sessions[3]) fprintf(stderr, "line: %s\n", BAD[i]);
+        CHECK(n == 0 && ln.sessions[0] == 0 && ln.sessions[1] == 0 && ln.sessions[2] == 0 && ln.sessions[3] == 0 && ln.limited == 0);
         /* and it does not disturb the good lines around it */
         pair(11, 70000, "0"); pair(12, 70000, "0");
         CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[0][3] == 70000 && ln.sessions[0] == 2);
@@ -729,7 +936,7 @@ static void test_learn_many(void) {
     int s = 0;
     while (L.n < 65000) { s++; L.n += (size_t)snprintf(L.t + L.n, sizeof L.t - L.n, "C1,%d,0,%d,10,1,10000,NA,1\n", s, 3000 + s); }
     CHECK(s > 1900);
-    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[0][0] == 3000u + (uint32_t)s - 3);   /* 4th highest of the last 8 */
+    CHECK(ev_learn_parse(L.t, &ln) == 1 && ln.w[0][0] == 3000u + (uint32_t)s - 4);   /* 5th highest of the last 8 */
     CHECK(ln.sessions[0] > 100 && ln.sessions[0] <= s);
     /* one endless line */
     memset(L.t, '1', 65000); memcpy(L.t, "C1,1,5,70000.", 13); L.t[65000] = 0;
@@ -760,8 +967,8 @@ static void test_learn_fuzz(void) {
         memcpy(copy, L.n - from == n ? L.t + from : L.t, n); copy[n] = 0;
         ev_learned_t ln, again;
         int points = ev_learn_parse(copy, &ln), seen = 0;
-        CHECK(points >= 0 && points <= 33 && ln.limited >= 0);
-        for (int r = 0; r < 3; r++) {
+        CHECK(points >= 0 && points <= 44 && ln.limited >= 0);
+        for (int r = 0; r < EV_RANGES; r++) {
             CHECK(ln.sessions[r] >= 0);
             for (int i = 0; i < 11; i++) {
                 seen += ln.has[r][i];
@@ -771,17 +978,32 @@ static void test_learn_fuzz(void) {
         CHECK(seen == points);
         CHECK(ev_learn_parse(copy, &again) == points && memcmp(&ln, &again, sizeof ln) == 0);   /* nothing left over */
         uint32_t w[11];
-        ev_curve_for_temp(1, (double)rnd(40) - 10, &ln, 150000, w);
+        ev_curve_for_temp(rnd(4) != 0, (double)rnd(40) - 10, &ln, 150000, w);
         for (int i = 0; i < 11; i++) CHECK(w[i] >= 3000 && w[i] <= 150000);
         free(copy);
     }
 }
 
+/* two fast charges in summer, no temperature ever: the curve must not be a summer one in winter */
+static void test_no_temp_never_faster(void) {
+    ev_learned_t ln;
+    uint32_t w[11];
+    reset();
+    for (int s = 1; s <= 2; s++) for (int b = 3; b < 16; b++) c1(s, b, 140000 - 1000 * b, "NA", "NA");
+    CHECK(ev_learn_parse(L.t, &ln) >= 5 && ln.has[EV_RANGE_NONE][5] && ln.w[EV_RANGE_NONE][5] > 100000);
+    ev_curve_for_temp(0, 0, &ln, 150000, w); CHECK(same(w, COLD));
+    /* slower ones do count */
+    reset();
+    for (int s = 1; s <= 2; s++) for (int b = 3; b < 16; b++) c1(s, b, 50000 - 1500 * b, "NA", "NA");
+    CHECK(ev_learn_parse(L.t, &ln) >= 5);
+    ev_curve_for_temp(0, 0, &ln, 150000, w); CHECK(w[5] == ln.w[EV_RANGE_NONE][5] && w[5] < 40000 && w[9] == 29000);
+}
+
 int main(void) {
-    test_live_temp(); test_curve_temp(); test_curve_update(); test_axis();
-    test_learn(); test_learn_median(); test_learn_borders(); test_learn_range(); test_learn_limited(); test_learn_damaged();
+    test_live_temp(); test_curve_temp(); test_curve_update(); test_curve_temp_lost(); test_no_temp_never_faster(); test_axis();
+    test_learn(); test_learn_median(); test_learn_no_temp(); test_learn_borders(); test_learn_range(); test_learn_limited(); test_learn_damaged();
     test_learn_many(); test_learn_fuzz();
-    test_live(); test_aux(); test_stale_charge_level(); test_range_unit(); test_smooth_max(); test_status_ready();
+    test_live(); test_aux(); test_stale_charge_level(); test_range_unit(); test_energy_order(); test_unit_memory(); test_smooth_max(); test_status_ready();
     test_rewrite(); test_idempotent(); test_component_id_collision(); test_rejects(); test_status();
     if (fails) { fprintf(stderr, "%d check(s) failed\n", fails); return 1; }
     printf("evroute_core: all tests passed\n");
