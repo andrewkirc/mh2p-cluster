@@ -238,6 +238,56 @@ static void test_aux(void) {
     CHECK(ev_smooth_aux(0, &lv, 10) == EV_AUX_DEFAULT_W);
 }
 
+/* energy_range as EvDataFeed writes it, beside a charge level, residual energy and range */
+static void pack_text(char *out, size_t cap, int soc, const char *kwh10, const char *max10, int state,
+                      int unit, const char *kwh, int range) {
+    snprintf(out, cap, "charge.currentChargeLevel=%d\nenergy_range.state=%d\nenergy_range.value=%s\n"
+             "energy_range_max.state=%d\nenergy_range_max.value=%s\nenergy_range_unit=%d\n"
+             "range_total.currentRangeUnit=1\nrange_total.currentRangeValue=%d\nrange_total.state=1\n"
+             "residual_energy.state=1\nresidual_energy.unit=1\nresidual_energy.value=%s\nend=1\n",
+             soc, state, kwh10, state, max10, unit, range, kwh);
+}
+
+/* The charge level that was not sent for an hour (US e-tron 55, P2711, 2026-12-25) */
+static void test_stale_charge_level(void) {
+    char t[1024];
+    ev_live_t lv;
+    ev_status_t st = { 0, 69200, 86500, 80000, 300, 380, 0, "{}", "{}" };
+
+    /* charge level still 80, the battery at 26.5 %: 0xA101 went out with 80 % and max_wh 27800 */
+    pack_text(t, sizeof t, 80, "202.0", "762.0", 1, 0, "20.15", 39);
+    CHECK(ev_live_parse(t, &lv) == 1 && lv.has_pack && lv.has_soc && lv.soc_pct == 80);
+    CHECK(ev_live_apply(&lv, &st) == (3 | EV_APPLIED_PACK));
+    CHECK(st.soc_e3 == 26509 && st.current_wh == 20200 && st.max_wh == 76200);
+    CHECK(st.range_km == 39 && st.full_range_km == 147 && st.low_range_warning == 1);
+    CHECK(ev_status_ready(EV_APPLIED_PACK | 3, 5, 30, 0) == 1);
+
+    /* with a fresh charge level both agree: the car showed 68 */
+    pack_text(t, sizeof t, 68, "522.0", "768.0", 1, 0, "52.15", 101);
+    CHECK(ev_live_parse(t, &lv) == 1 && ev_live_apply(&lv, &st) == (3 | EV_APPLIED_PACK));
+    CHECK(st.soc_e3 == 67969 && st.max_wh == 76800);
+
+    /* below 5 % it keeps going, the energies are the car's own */
+    pack_text(t, sizeof t, 3, "26.5", "767.0", 1, 0, "2.65", 5);
+    CHECK(ev_live_parse(t, &lv) == 1 && ev_live_apply(&lv, &st) == (3 | EV_APPLIED_PACK));
+    CHECK(st.soc_e3 == 3455 && st.current_wh == 2650 && st.max_wh == 76700 && st.full_range_km == 145);
+
+    /* a little more than full: never above 100 %, never more energy than fits */
+    pack_text(t, sizeof t, 100, "768.0", "765.0", 1, 0, "76.8", 185);
+    CHECK(ev_live_parse(t, &lv) == 1 && ev_live_apply(&lv, &st) == (3 | EV_APPLIED_PACK));
+    CHECK(st.soc_e3 == 100000 && st.current_wh == 76800 && st.max_wh == 76800);
+
+    /* not available (3276.75, state 4), another unit or implausible: charge level as before */
+    static const struct { const char *e, *m; int state, unit; } BAD[] = {
+        { "3276.75", "3276.75", 4, 0 }, { "202.0", "762.0", 1, 1 }, { "0.0", "762.0", 1, 0 },
+        { "20.2", "76.2", 1, 0 }, { "202.0", "3276.75", 1, 0 }, { "900.0", "762.0", 1, 0 } };
+    for (size_t i = 0; i < sizeof BAD / sizeof *BAD; i++) {
+        pack_text(t, sizeof t, 26, BAD[i].e, BAD[i].m, BAD[i].state, BAD[i].unit, "20.15", 39);
+        CHECK(ev_live_parse(t, &lv) == 1 && !lv.has_pack && ev_live_apply(&lv, &st) == 3);
+        CHECK(st.soc_e3 == 26000 && st.current_wh == 20150 && st.max_wh == 77500 && st.full_range_km == 150);
+    }
+}
+
 static void test_status_ready(void) {
     CHECK(ev_status_ready(3, 5, 30, 0) == 1);
     CHECK(ev_status_ready(3 | 4 | 8, 30, 30, 0) == 1);
@@ -273,7 +323,7 @@ static void test_smooth_max(void) {
 }
 
 int main(void) {
-    test_live(); test_aux(); test_smooth_max(); test_status_ready();
+    test_live(); test_aux(); test_stale_charge_level(); test_smooth_max(); test_status_ready();
     test_rewrite(); test_idempotent(); test_component_id_collision(); test_rejects(); test_status();
     if (fails) { fprintf(stderr, "%d check(s) failed\n", fails); return 1; }
     printf("evroute_core: all tests passed\n");

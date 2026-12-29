@@ -58,7 +58,14 @@ size_t ev_build_status(uint8_t *out, size_t out_cap, const ev_status_t *st);
 /* ---- live car data (/tmp/evdata, written by the HMI's EvDataFeed) ----
  * Units decoded on the e-tron P2873 US, 2026-12-06:
  *   charge.currentChargeLevel       state of charge, %
+ *                                   Only sent now and then: on a US e-tron 55 (P2711) it stayed at
+ *                                   80 for 67 minutes of driving while the battery went down to
+ *                                   about 26 %. Used only when energy_range is not valid.
  *   residual_energy.value / .unit   kWh when unit == 1
+ *   energy_range / energy_range_max energy in the battery and when full, 0.1 kWh when
+ *                                   energy_range_unit == 0 (202.0 of 762.0 -> 20.2 of 76.2 kWh).
+ *                                   Follows the drive; energy / max was within 1.3 points of a
+ *                                   newly sent currentChargeLevel. State 4 = not available yet.
  *   range_total.currentRangeValue   km when currentRangeUnit == 1 (327 km while the car showed ~203 mi)
  *   speed_cons_1..10.value          Wh per 10 m, accepted 0.5..20 (1.72 -> 0.172 Wh/m); speed_cons_unit
  *                                   is NOT a unit (15 one day, 4 the next, same scale)
@@ -69,8 +76,9 @@ size_t ev_build_status(uint8_t *out, size_t out_cap, const ev_status_t *st);
  *                                   state 4 / 655.35 = not available yet. Unit not yet confirmed by a
  *                                   parked max-heat test. */
 typedef struct {
-    int has_soc, has_energy, has_range, has_cons, has_grade, has_aux;
+    int has_soc, has_energy, has_pack, has_range, has_cons, has_grade, has_aux;
     double soc_pct, energy_kwh, range_km;
+    double pack_kwh, pack_max_kwh;         /* energy_range: in the battery now, and when full */
     double cons_wh_per_m[10];
     double rise_wh_per_m, fall_wh_per_m;
     double aux_w;                          /* sum of the four consumers, W */
@@ -81,7 +89,10 @@ typedef struct {
 int ev_live_parse(const char *text, ev_live_t *lv);
 
 /* Apply live values to a status (soc, energies, ranges). Returns a bitmask of what was applied:
- * 1 soc+energy, 2 range. Leaves fields alone that have no valid live value. */
+ * 1 soc+energy, 2 range, EV_APPLIED_PACK when soc and max_wh come from the car's own energy and
+ * full energy (has_pack) and not from currentChargeLevel. Leaves fields alone that have no valid
+ * live value. */
+#define EV_APPLIED_PACK 16   /* 4 and 8 are evroute.c's consumption and charging contracts */
 int ev_live_apply(const ev_live_t *lv, ev_status_t *st);
 
 /* Whether a 0xA101 may go out. Live SOC+energy and range must both have come from this read

@@ -173,7 +173,9 @@ static int load_live(void) {
     ev_live_t lv;
     if (!read_file(EVDATA_PATH, text, sizeof text) || !ev_live_parse(text, &lv)) return -1;
     int applied = ev_live_apply(&lv, &g_st);
-    /* (applied & 1): max_wh is this update's energy / SOC; average it (#8) */
+    /* (applied & 1): max_wh is this update's energy / SOC; average it (#8). The car's own full
+     * energy needs no averaging: start the average over from it, so it goes out at once. */
+    if (applied & EV_APPLIED_PACK) g_smooth.max_valid = 0;
     if (applied & 1) g_st.max_wh = ev_smooth_max(&g_smooth, g_st.max_wh, g_st.current_wh);
     time_t now = time(NULL);
     g_aux_w = ev_smooth_aux(&g_smooth, &lv, g_last_live ? (double)(now - g_last_live) : 0.0);

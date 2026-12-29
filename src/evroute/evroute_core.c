@@ -237,6 +237,12 @@ int ev_live_parse(const char *text, ev_live_t *lv) {
         kv_is(text, "residual_energy.state", 1) && d > 0 && d < 200) {
         lv->energy_kwh = d; lv->has_energy = 1;
     }
+    /* one callback carries both, so they always belong together */
+    if (kv_num(text, "energy_range.value", &d) && kv_is(text, "energy_range.state", 1) &&
+        kv_num(text, "energy_range_max.value", &s) && kv_is(text, "energy_range_max.state", 1) &&
+        kv_is(text, "energy_range_unit", 0) && d > 0 && s >= 100 && s < 2000 && d <= s * 1.05) {
+        lv->pack_kwh = d / 10.0; lv->pack_max_kwh = s / 10.0; lv->has_pack = 1;
+    }
     if (kv_num(text, "range_total.currentRangeValue", &d) && kv_is(text, "range_total.currentRangeUnit", 1) &&
         kv_is(text, "range_total.state", 1) && d >= 0 && d < 2000) {
         lv->range_km = d; lv->has_range = 1;
@@ -299,7 +305,21 @@ uint32_t ev_smooth_max(ev_smooth_t *sm, uint32_t raw_max_wh, uint32_t current_wh
 int ev_live_apply(const ev_live_t *lv, ev_status_t *st) {
     int applied = 0;
     if (!lv || !st) return 0;
-    if (lv->has_soc && lv->has_energy && lv->soc_pct >= 5) {
+    double soc = lv->has_soc && lv->soc_pct >= 5 ? lv->soc_pct : 0;   /* 0: no full range from it */
+    if (lv->has_pack) {
+        /* The car's own energy and full energy. currentChargeLevel can be an hour old, and
+         * energy / old SOC then makes the battery look far too small (max_wh 27.8 kWh sent for a
+         * 76 kWh one), so Apple Maps promised much more charge on arrival than there was. */
+        uint32_t cur = (uint32_t)(lv->pack_kwh * 1000.0 + 0.5);
+        uint32_t max = (uint32_t)(lv->pack_max_kwh * 1000.0 + 0.5);
+        if (max < cur) max = cur;
+        soc = lv->pack_kwh * 100.0 / lv->pack_max_kwh;
+        if (soc > 100) soc = 100;
+        st->min_wh = 0; st->current_wh = cur; st->max_wh = max;
+        st->soc_e3 = (uint32_t)(soc * 1000.0 + 0.5);
+        applied |= 1 | EV_APPLIED_PACK;
+        if (soc < 1) soc = 0;   /* whole km / a tiny SOC says nothing */
+    } else if (lv->has_soc && lv->has_energy && lv->soc_pct >= 5) {
         uint32_t cur = (uint32_t)(lv->energy_kwh * 1000.0 + 0.5);
         uint32_t max = (uint32_t)(lv->energy_kwh * 100000.0 / lv->soc_pct + 0.5);
         if (max >= cur && max < 200000) {
@@ -310,8 +330,8 @@ int ev_live_apply(const ev_live_t *lv, ev_status_t *st) {
     }
     if (lv->has_range) {
         st->range_km = (uint16_t)(lv->range_km + 0.5);
-        if (lv->has_soc && lv->soc_pct >= 5) {
-            double full = lv->range_km * 100.0 / lv->soc_pct;
+        if (soc > 0) {
+            double full = lv->range_km * 100.0 / soc;
             if (full < 2000) st->full_range_km = (uint16_t)(full + 0.5);
         }
         st->low_range_warning = lv->range_km < 40 ? 1 : 0;
