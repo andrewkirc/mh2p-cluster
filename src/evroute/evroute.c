@@ -15,6 +15,11 @@
  *               older than live_max_age_s (default 3 x interval_s; EvDataFeed rewrites it at least
  *               every interval_s, so an old file means it stopped or never started)
  *   test_values=1  debug only: send the static evroute.conf values when there is no live data
+ *   charge_curve=auto|cold|warm  charging curve: by outside temperature (default), or forced
+ *   charge_learn=1|0  replace parts of the curve with what the car's own DC charges measured (default 1)
+ *
+ * Reads /tmp/evdata (live values) and, with charge_learn=1, /mnt/ota/modkit/Logs/evcharge.log
+ * (DC charge record, written by the HMI's EvChargeRecorder; read once after each 0xA100).
  *
  * Log: /mnt/ota/modkit/Logs/evroute-runtime.log (dio_manager runs as user carplay; that folder is
  * world-writable and the ModKit copies it to the card on the next insert, no SSH needed).
@@ -31,11 +36,16 @@
 #include <stdint.h>
 #include <sys/stat.h>
 
+#ifndef CONF_PATH              /* test_evroute_hook.c has its own paths */
 #define CONF_PATH   "/mnt/app/eso/bin/apps/cluster/evroute.conf"
+#define EVDATA_PATH "/tmp/evdata"
+#define CHARGE_LOG_PATH "/mnt/ota/modkit/Logs/evcharge.log"
 #define LOG_PATH    "/mnt/ota/modkit/Logs/evroute-runtime.log"  /* not evroute.log: the card is FAT (case-insensitive) and the ModKit writes Logs/EvRoute.log for the mod install */
+#endif
 #define LOG_LIMIT   600        /* lines per dio_manager start */
 #define LOG_MAX_BYTES 300000L  /* then rotate to .1: the ModKit never clears its Logs folder (#19) */
 #define JSON_MAX    4096
+#define CHARGE_LOG_MAX  65536      /* of a larger file only the end is read */
 
 #define SYM_DEPLOY   "_ZN4iap219CIAP2ControlSession13deployMessageERKNS_30CIAP2ControlSessionMessageViewE"
 #define SYM_SEND2SES "_ZN4iap29CIAP2Link13sendToSessionERKNS_15CIAP2PacketViewE"
@@ -53,6 +63,8 @@ static int g_enabled, g_identify, g_status;
 static int g_interval_s = 10;
 static int g_test_values;              /* debug: static conf values allowed without live data */
 static long g_live_max_age_s;          /* 0: EV_LIVE_AGE_INTERVALS x interval_s */
+static int g_charge_mode = EV_CURVE_AUTO;
+static int g_charge_learn = 1;
 static char g_name[64] = "Audi e-tron";
 static ev_vehicle_t g_veh;
 static ev_status_t  g_st;
@@ -60,6 +72,7 @@ static char g_charging[JSON_MAX], g_consumption[JSON_MAX];
 
 static volatile int g_subscribed;      /* iPhone sent 0xA100 and no 0xA102 since */
 static volatile time_t g_last_sent;
+static volatile int g_repick;          /* new 0xA100: pick the charging curve again */
 static uint8_t g_ident_buf[8192];     /* lives for the session, like dio_cluster's buffer */
 static int g_in_inject;               /* no re-entry from our own deploy */
 static long g_logged;
@@ -104,6 +117,15 @@ static int read_file(const char *path, char *buf, size_t cap) {
     return n > 0;
 }
 
+/* without blanks and line end around it */
+static char *trim(char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    size_t n = strlen(s);
+    while (n && strchr(" \t\r\n", s[n - 1])) n--;
+    s[n] = 0;
+    return s;
+}
+
 static void load_conf(void) {
     FILE *f = fopen(CONF_PATH, "r");
     if (!f) return;
@@ -111,26 +133,39 @@ static void load_conf(void) {
     g_veh.dc_connector = EV_CONNECTOR_CCS; g_veh.dc_max_w = 150000; g_veh.ac_max_w = 11000;
     g_st.max_wh = 86500; g_st.soc_e3 = 80000; g_st.range_km = 300; g_st.full_range_km = 380;
     while (fgets(line, sizeof line, f)) {
-        char *eq = strchr(line, '='), *v;
+        char *eq = strchr(line, '='), *k, *v;
         if (line[0] == '#' || !eq) continue;
-        *eq = 0; v = eq + 1; v[strcspn(v, "\r\n")] = 0;
-        if (!strcmp(line, "identify")) g_identify = atoi(v);
-        else if (!strcmp(line, "status")) g_status = atoi(v);
-        else if (!strcmp(line, "interval_s")) g_interval_s = atoi(v);
-        else if (!strcmp(line, "test_values")) g_test_values = atoi(v);
-        else if (!strcmp(line, "live_max_age_s")) g_live_max_age_s = atol(v);
-        else if (!strcmp(line, "name")) snprintf(g_name, sizeof g_name, "%s", v);
-        else if (!strcmp(line, "dc_max_w")) g_veh.dc_max_w = (uint32_t)strtoul(v, 0, 10);
-        else if (!strcmp(line, "ac_max_w")) g_veh.ac_max_w = (uint32_t)strtoul(v, 0, 10);
-        else if (!strcmp(line, "max_wh")) g_st.max_wh = (uint32_t)strtoul(v, 0, 10);
-        else if (!strcmp(line, "soc_e3")) g_st.soc_e3 = (uint32_t)strtoul(v, 0, 10);
-        else if (!strcmp(line, "range_km")) g_st.range_km = (uint16_t)atoi(v);
-        else if (!strcmp(line, "full_range_km")) g_st.full_range_km = (uint16_t)atoi(v);
-        else if (!strcmp(line, "charging_json")) snprintf(charging_path, sizeof charging_path, "%s", v);
-        else if (!strcmp(line, "consumption_json")) snprintf(consumption_path, sizeof consumption_path, "%s", v);
+        *eq = 0; k = trim(line); v = trim(eq + 1);
+        if (!strcmp(k, "identify")) g_identify = atoi(v);
+        else if (!strcmp(k, "status")) g_status = atoi(v);
+        else if (!strcmp(k, "interval_s")) g_interval_s = atoi(v);
+        else if (!strcmp(k, "test_values")) g_test_values = atoi(v);
+        else if (!strcmp(k, "live_max_age_s")) g_live_max_age_s = atol(v);
+        else if (!strcmp(k, "charge_learn")) g_charge_learn = atoi(v) != 0;
+        else if (!strcmp(k, "charge_curve")) {
+            if (!strcmp(v, "cold")) g_charge_mode = EV_CURVE_COLD;
+            else if (!strcmp(v, "warm")) g_charge_mode = EV_CURVE_WARM;
+            else {
+                g_charge_mode = EV_CURVE_AUTO;
+                if (strcmp(v, "auto")) elog("charge_curve=%s unknown, using auto", v);
+            }
+        }
+        else if (!strcmp(k, "name")) snprintf(g_name, sizeof g_name, "%s", v);
+        else if (!strcmp(k, "dc_max_w")) g_veh.dc_max_w = (uint32_t)strtoul(v, 0, 10);
+        else if (!strcmp(k, "ac_max_w")) g_veh.ac_max_w = (uint32_t)strtoul(v, 0, 10);
+        else if (!strcmp(k, "max_wh")) g_st.max_wh = (uint32_t)strtoul(v, 0, 10);
+        else if (!strcmp(k, "soc_e3")) g_st.soc_e3 = (uint32_t)strtoul(v, 0, 10);
+        else if (!strcmp(k, "range_km")) g_st.range_km = (uint16_t)atoi(v);
+        else if (!strcmp(k, "full_range_km")) g_st.full_range_km = (uint16_t)atoi(v);
+        else if (!strcmp(k, "charging_json")) snprintf(charging_path, sizeof charging_path, "%s", v);
+        else if (!strcmp(k, "consumption_json")) snprintf(consumption_path, sizeof consumption_path, "%s", v);
     }
     fclose(f);
     if (g_interval_s < 5) g_interval_s = 5;
+    if (g_veh.dc_max_w < 10000u || g_veh.dc_max_w > 1000000u) {   /* caps the charging curve */
+        elog("dc_max_w=%u is not usable, using 150000", (unsigned)g_veh.dc_max_w);
+        g_veh.dc_max_w = 150000;
+    }
     /* EvDataFeed's heartbeat rewrites /tmp/evdata every interval_s; never below that limit */
     if (g_live_max_age_s < (long)EV_LIVE_AGE_INTERVALS * g_interval_s)
         g_live_max_age_s = (long)EV_LIVE_AGE_INTERVALS * g_interval_s;
@@ -151,14 +186,14 @@ static void load_conf(void) {
 
 /* Live values from the HMI's EvDataFeed (/tmp/evdata). Anything missing or in an unexpected unit
  * keeps the previous value; send_status() only sends when SOC and range came from this read (or
- * test_values=1). Charging curve: placeholder until measured on a DC charge. */
-#define EVDATA_PATH "/tmp/evdata"
-static const uint32_t CHARGE_W[11] = { 150000, 150000, 150000, 150000, 150000, 150000,
-                                       150000, 140000, 100000, 60000, 30000 };
+ * test_values=1). Charging curve: by outside temperature, and learned from earlier DC charges. */
 static char g_live_charging[JSON_MAX], g_live_consumption[JSON_MAX];
 static ev_smooth_t g_smooth;
 static double g_aux_w = EV_AUX_DEFAULT_W;
 static time_t g_last_live;
+static ev_curve_state_t g_curve;
+static ev_learned_t g_learned;
+static char g_temp[16] = "none";       /* outside temperature of the last read, for the log */
 
 /* seconds since /tmp/evdata was last written, -1 if it is not there */
 static long live_age_s(void) {
@@ -166,6 +201,40 @@ static long live_age_s(void) {
     if (stat(EVDATA_PATH, &sb) != 0) return -1;
     long age = (long)(time(NULL) - sb.st_mtime);
     return age < 0 ? 0 : age;   /* clock set back: treat as just written */
+}
+
+/* Reads the DC charge record. A missing or unreadable file leaves nothing learned. */
+static void load_learned(void) {
+    static char text[CHARGE_LOG_MAX + 1];
+    memset(&g_learned, 0, sizeof g_learned);
+    FILE *f = fopen(CHARGE_LOG_PATH, "r");
+    if (!f) return;
+    long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    int cut = size > CHARGE_LOG_MAX;
+    if (size < 0 || fseek(f, cut ? size - CHARGE_LOG_MAX : 0L, SEEK_SET) != 0) { fclose(f); return; }
+    size_t n = fread(text, 1, CHARGE_LOG_MAX, f);
+    fclose(f);
+    text[n] = 0;
+    for (size_t i = 0; i < n; i++) if (!text[i]) text[i] = '\n';   /* left by a power cut */
+    const char *start = text;
+    if (cut) { start = strchr(text, '\n'); start = start ? start + 1 : text + n; }
+    ev_learn_parse(start, &g_learned);
+}
+
+/* Holds the charging curve, picking it again after a new 0xA100 or a large temperature change. */
+static void update_curve(const ev_live_t *lv) {
+    if (g_repick) { g_repick = 0; g_curve.valid = 0; }
+    if (!g_curve.valid && g_charge_learn) load_learned();
+    const ev_learned_t *ln = g_charge_learn ? &g_learned : NULL;
+    if (!ev_curve_update(&g_curve, g_charge_mode, lv->has_temp, lv->temp_c, ln, g_veh.dc_max_w)) return;
+    char kw[11 * 5 + 1];
+    size_t o = 0;
+    for (int i = 0; i < 11 && o < sizeof kw; i++)
+        o += (size_t)snprintf(kw + o, sizeof kw - o, " %u", (unsigned)((g_curve.w[i] + 500u) / 1000u));
+    elog("charging curve: mode=%s temp_c=%s sessions cold=%d mid=%d warm=%d limited=%d kW:%s",
+         g_charge_mode == EV_CURVE_COLD ? "cold" : g_charge_mode == EV_CURVE_WARM ? "warm" : "auto",
+         g_temp, ln ? ln->sessions[EV_RANGE_COLD] : 0, ln ? ln->sessions[EV_RANGE_MID] : 0,
+         ln ? ln->sessions[EV_RANGE_WARM] : 0, ln ? ln->limited : 0, kw);
 }
 
 static int load_live(void) {
@@ -182,8 +251,14 @@ static int load_live(void) {
     g_last_live = now;
     if (ev_consumption_json(g_live_consumption, sizeof g_live_consumption, &lv, g_aux_w))
         { g_st.consumption_json = g_live_consumption; applied |= 4; }
-    if ((applied & 1) && ev_charging_json(g_live_charging, sizeof g_live_charging, g_st.max_wh, CHARGE_W))
-        { g_st.charging_json = g_live_charging; applied |= 8; }
+    if (lv.has_temp) snprintf(g_temp, sizeof g_temp, "%.1f", lv.temp_c);
+    else snprintf(g_temp, sizeof g_temp, "none");
+    if (applied & 1) {
+        update_curve(&lv);
+        uint32_t axis = ev_axis_update(&g_curve, g_st.max_wh);
+        if (ev_charging_json(g_live_charging, sizeof g_live_charging, axis, g_curve.w))
+            { g_st.charging_json = g_live_charging; applied |= 8; }
+    }
     return applied;
 }
 
@@ -216,9 +291,9 @@ static void send_status(void *session) {
     static time_t last_logged;
     sends++;
     if (g_last_sent - last_logged >= 60) {
-        elog("0xA101 sent x%lu: soc_e3=%u current_wh=%u max_wh=%u range_km=%u full_km=%u aux_w=%d live=%d rc=%d",
+        elog("0xA101 sent x%lu: soc_e3=%u current_wh=%u max_wh=%u range_km=%u full_km=%u aux_w=%d temp_c=%s live=%d rc=%d",
              sends, g_st.soc_e3, g_st.current_wh, g_st.max_wh, g_st.range_km, g_st.full_range_km,
-             (int)g_aux_w, live, rc);
+             (int)g_aux_w, g_temp, live, rc);
         if (live & 4) elog("consumption: %s", g_st.consumption_json);
         last_logged = g_last_sent;
     }
@@ -268,6 +343,7 @@ int _ZN4iap29CIAP2Link13sendToSessionERKNS_15CIAP2PacketViewE(void *self, const 
                 if (plen >= 6 && plen <= 512) elog_hex("rejected params", d + 9, plen);
             } else if (id == EV_MSG_STATUS_START) {
                 g_subscribed = 1; g_last_sent = 0;
+                g_repick = 1;          /* only a flag here: this may be another thread */
                 elog("0xA100 StartVehicleStatusUpdates from iPhone: EV identity accepted by iOS");
             } else if (id == EV_MSG_STATUS_STOP) {
                 g_subscribed = 0;

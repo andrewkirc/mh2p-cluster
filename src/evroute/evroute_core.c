@@ -217,6 +217,8 @@ static int kv_num(const char *text, const char *key, double *out) {
     if (!v) return 0;
     double d = strtod(v, &end);
     if (end == v) return 0;
+    for (; v < end; v++)   /* strtod also takes "nan", "inf" and hex: all have an n or an x */
+        if (*v == 'n' || *v == 'N' || *v == 'x' || *v == 'X') return 0;
     *out = d;
     return 1;
 }
@@ -283,6 +285,9 @@ int ev_live_parse(const char *text, ev_live_t *lv) {
             else sum += d * 100.0;
         }
         if (ok) { lv->aux_w = sum; lv->has_aux = 1; }
+    }
+    if (kv_num(text, "outside_temp.value", &d) && kv_is(text, "outside_temp.state", 1) && d >= -50 && d <= 60) {
+        lv->temp_c = d; lv->has_temp = 1;
     }
     return 1;
 }
@@ -368,6 +373,243 @@ size_t ev_consumption_json(char *out, size_t cap, const ev_live_t *lv, double au
                  "\"vehicle_altitude_loss_consumption_wh_per_m\":%.2f}}", lv->rise_wh_per_m, lv->fall_wh_per_m);
     if (r < 0 || (size_t)r >= cap - n) return 0;
     return n + (size_t)r;
+}
+
+/* ---------------- charging curve ---------------- */
+
+/* W at 0, 10 .. 100 % state of charge, until the car's own charges replace them */
+static const uint32_t START_COLD[11] = { 60000, 60000, 60000, 60000, 60000, 60000, 69000, 63000, 43000, 29000, 15000 };
+static const uint32_t START_WARM[11] = { 100000, 150000, 150000, 150000, 150000, 150000, 150000, 150000, 110000, 75000, 50000 };
+
+#define LEARN_BANDS     20
+#define LEARN_NEWEST    8      /* sessions per range and band that count */
+#define LEARN_SESSIONS  192    /* sessions kept while reading; of more, the newest */
+
+/* One session of evcharge.log. Bit k of a mask: band k has the value. */
+typedef struct {
+    uint32_t id, got, got_a, got_t;
+    uint32_t w[LEARN_BANDS];
+    uint16_t a10[LEARN_BANDS];     /* 0.1 A */
+    int16_t  t10[LEARN_BANDS];     /* 0.1 degrees C */
+} learn_session;
+
+/* Reads one field up to stop (',' or the line end) and moves *p behind it. Plain decimals only:
+ * no exponent, no hex, no nan. Returns 1 for a number, 2 for "NA", 0 for anything else. */
+static int learn_field(const char **p, const char *end, char stop, double *out) {
+    const char *s = *p;
+    int neg = 0, digits = 0, r = 1;
+    double v = 0, unit = 1;
+    if (end - s >= 2 && s[0] == 'N' && s[1] == 'A') { s += 2; r = 2; }
+    else {
+        if (s < end && *s == '-') { neg = 1; s++; }
+        for (; s < end && *s >= '0' && *s <= '9'; s++) {
+            if (++digits > 15) return 0;
+            v = v * 10 + (*s - '0');
+        }
+        if (!digits) return 0;
+        if (s < end && *s == '.') {
+            const char *first = ++s;
+            for (; s < end && *s >= '0' && *s <= '9'; s++)
+                if (s - first < 6) { unit *= 0.1; v += (*s - '0') * unit; }
+            if (s == first) return 0;
+        }
+    }
+    if (stop == ',') {
+        if (s >= end || *s != ',') return 0;
+        s++;
+    } else if (s != end) return 0;
+    *p = s;
+    *out = neg ? -v : v;
+    return r;
+}
+
+/* The session's slot, moved to the front of order[] (newest first). A new session takes a free
+ * slot, or that of the oldest one. */
+static learn_session *learn_slot(learn_session *all, uint8_t *order, int *n, uint32_t id) {
+    int k = 0;
+    while (k < *n && all[order[k]].id != id) k++;
+    if (k == *n) {
+        if (*n < LEARN_SESSIONS) { order[k] = (uint8_t)k; (*n)++; }
+        else k--;
+        memset(&all[order[k]], 0, sizeof *all);
+        all[order[k]].id = id;
+    }
+    uint8_t slot = order[k];
+    for (; k > 0; k--) order[k] = order[k - 1];
+    order[0] = slot;
+    return &all[slot];
+}
+
+/* One line without its line end. Anything but a complete C1 line within the bounds is skipped. */
+static void learn_line(const char *p, const char *end, learn_session *all, uint8_t *order, int *n) {
+    double id, band, w, secs, temp, max_wh, amps, when;
+    if (end - p < 3 || p[0] != 'C' || p[1] != '1' || p[2] != ',') return;
+    p += 3;
+    if (learn_field(&p, end, ',', &id) != 1 || learn_field(&p, end, ',', &band) != 1 ||
+        learn_field(&p, end, ',', &w) != 1 || learn_field(&p, end, ',', &secs) != 1) return;
+    int has_t = learn_field(&p, end, ',', &temp);
+    if (!has_t || learn_field(&p, end, ',', &max_wh) != 1) return;
+    int has_a = learn_field(&p, end, ',', &amps);
+    if (!has_a || learn_field(&p, end, 0, &when) != 1) return;
+    if (id < 0 || id > 4294967295.0 || band < 0 || band >= LEARN_BANDS || w < 3000 || w > 270000 ||
+        secs < 10 || secs > 7200 || max_wh < 10000 || max_wh > 200000) return;
+    uint32_t sid = (uint32_t)id;
+    int b = (int)band;
+    if ((double)sid != id || (double)b != band) return;
+
+    learn_session *s = learn_slot(all, order, n, sid);
+    uint32_t bit = 1u << b;                 /* a band that comes twice: the later line replaces all of it */
+    s->got |= bit; s->got_a &= ~bit; s->got_t &= ~bit;
+    s->w[b] = (uint32_t)(w + 0.5);
+    if (has_a == 1 && amps >= 1 && amps <= 1000) { s->a10[b] = (uint16_t)(amps * 10 + 0.5); s->got_a |= bit; }
+    if (has_t == 1 && temp >= -50 && temp <= 60) {
+        s->t10[b] = (int16_t)(temp * 10 + (temp < 0 ? -0.5 : 0.5)); s->got_t |= bit;
+    }
+}
+
+/* All n values within pct % of their mean. Integers: the largest term is 100000 * 20 * 100. */
+static int learn_steady(uint32_t lo, uint32_t hi, uint32_t sum, uint32_t n, uint32_t pct) {
+    return (hi * n - sum) * 100u <= sum * pct && (sum - lo * n) * 100u <= sum * pct;
+}
+
+/* Takes out the bands where the charger and not the car set the power: 3 or more in a row below
+ * 100 kW at a steady current (power, where one has no current). The car's own limit moves with the
+ * state of charge. In a row = as recorded: bands missing in between do not end it. The other bands
+ * of the session stay, so a cold battery that is steady for a while loses only that part. Returns
+ * whether there were any. */
+static int learn_drop_limited(learn_session *s) {
+    int band[LEARN_BANDS], n = 0;
+    uint32_t drop = 0;
+    for (int b = 0; b < LEARN_BANDS; b++) if (s->got >> b & 1u) band[n++] = b;
+    for (int first = 0; first + 3 <= n; first++) {
+        uint32_t row = 0, bits = 0, wlo = 0, whi = 0, wsum = 0, alo = 0, ahi = 0, asum = 0;
+        int all_a = 1;
+        for (int k = first; k < n && s->w[band[k]] < 100000u; k++) {
+            uint32_t bit = 1u << band[k], w = s->w[band[k]], a = s->a10[band[k]];
+            if (!(s->got_a & bit)) all_a = 0;
+            if (!row || w < wlo) wlo = w;
+            if (!row || w > whi) whi = w;
+            if (!row || a < alo) alo = a;
+            if (!row || a > ahi) ahi = a;
+            wsum += w; asum += a; row++; bits |= bit;
+            if (row >= 3 && (all_a ? learn_steady(alo, ahi, asum, row, 2) : learn_steady(wlo, whi, wsum, row, 3)))
+                drop |= bits;
+        }
+    }
+    s->got &= ~drop;
+    return drop != 0;
+}
+
+static int learn_range(const learn_session *s) {
+    int sum = 0, n = 0;
+    for (int b = 0; b < LEARN_BANDS; b++) if (s->got_t >> b & 1u) { sum += s->t10[b]; n++; }
+    if (!n) return EV_RANGE_MID;
+    return sum < (int)(EV_TEMP_COLD_MAX_C * 10) * n ? EV_RANGE_COLD : sum > (int)(EV_TEMP_MID_MAX_C * 10) * n ? EV_RANGE_WARM : EV_RANGE_MID;
+}
+
+/* The lines of a session may be anywhere in the text; the newest session is the one with the last
+ * line. Not reentrant: the work array (34 KB) is static to keep it off the caller's stack. */
+int ev_learn_parse(const char *text, ev_learned_t *out) {
+    static learn_session all[LEARN_SESSIONS];
+    static uint8_t order[LEARN_SESSIONS];
+    uint32_t got[3] = { 0, 0, 0 }, val[3][LEARN_BANDS];
+    int n = 0, points = 0;
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    if (!text) return 0;
+    while (*text) {
+        const char *end = text;
+        while (*end && *end != '\n') end++;
+        const char *next = *end ? end + 1 : end;
+        if (end > text && end[-1] == '\r') end--;
+        learn_line(text, end, all, order, &n);
+        text = next;
+    }
+
+    /* order[]: newest session first. range[]: -1 = nothing left of it */
+    uint32_t top[LEARN_NEWEST];
+    int8_t range[LEARN_SESSIONS];
+    for (int k = 0; k < n; k++) {
+        learn_session *s = &all[order[k]];
+        range[k] = (int8_t)learn_range(s);
+        if (learn_drop_limited(s)) out->limited++;
+        if (s->got) out->sessions[range[k]]++;
+        else range[k] = -1;
+    }
+    for (int r = 0; r < 3; r++) for (int b = 0; b < LEARN_BANDS; b++) {
+        int m = 0;
+        for (int k = 0; k < n && m < LEARN_NEWEST; k++) {
+            const learn_session *s = &all[order[k]];
+            if (range[k] != r || !(s->got >> b & 1u)) continue;
+            int i = m++;                    /* sorted high to low */
+            for (; i > 0 && top[i - 1] < s->w[b]; i--) top[i] = top[i - 1];
+            top[i] = s->w[b];
+        }
+        if (m >= EV_LEARN_MIN_SESSIONS) { val[r][b] = top[(m - 1) / 2]; got[r] |= 1u << b; }
+    }
+    for (int r = 0; r < 3; r++) for (int i = 0; i <= 10; i++) {
+        int lo = i == 0 ? 0 : 2 * i - 1, hi = i == 10 ? 19 : 2 * i;   /* the bands beside 10i % */
+        if (!(got[r] >> lo & 1u) || !(got[r] >> hi & 1u)) continue;
+        out->w[r][i] = (val[r][lo] + val[r][hi] + 1u) / 2u;
+        out->has[r][i] = 1;
+        points++;
+    }
+    return points;
+}
+
+void ev_curve_for_temp(int has_temp, double temp_c, const ev_learned_t *ln, uint32_t dc_max_w,
+                       uint32_t out[11]) {
+    int a = EV_RANGE_MID, b = EV_RANGE_MID;     /* between ranges a and b: anchors ta, tb, border */
+    double ta = 0, tb = 1, border = 0;
+    if (!out) return;
+    if (has_temp && temp_c == temp_c) {         /* not nan */
+        if (temp_c <= EV_TEMP_COLD_C) a = b = EV_RANGE_COLD;
+        else if (temp_c >= EV_TEMP_WARM_C) a = b = EV_RANGE_WARM;
+        else if (temp_c < EV_TEMP_MID_C) { a = EV_RANGE_COLD; ta = EV_TEMP_COLD_C; tb = EV_TEMP_MID_C; border = EV_TEMP_COLD_MAX_C; }
+        else { b = EV_RANGE_WARM; ta = EV_TEMP_MID_C; tb = EV_TEMP_WARM_C; border = EV_TEMP_MID_MAX_C; }
+    }
+    for (int i = 0; i <= 10; i++) {
+        uint32_t w[3];
+        w[EV_RANGE_COLD] = START_COLD[i];
+        w[EV_RANGE_MID] = (START_COLD[i] + START_WARM[i]) / 2u;
+        w[EV_RANGE_WARM] = START_WARM[i];
+        for (int r = 0; ln && r < 3; r++) if (ln->has[r][i]) w[r] = ln->w[r][i];
+        double k = 0;
+        if (a != b) {
+            int ha = ln && ln->has[a][i], hb = ln && ln->has[b][i];
+            double from = ha && !hb ? border : ta, to = hb && !ha ? border : tb;
+            k = temp_c <= from ? 0 : temp_c >= to ? 1 : (temp_c - from) / (to - from);
+        }
+        uint32_t v = (uint32_t)((double)w[a] + ((double)w[b] - (double)w[a]) * k + 0.5);
+        out[i] = v > dc_max_w ? dc_max_w : v;
+    }
+}
+
+int ev_curve_update(ev_curve_state_t *cs, int mode, int has_temp, double temp_c,
+                    const ev_learned_t *ln, uint32_t dc_max_w) {
+    if (!cs) return 0;
+    double step = EV_TEMP_REPICK_C;
+    if (mode == EV_CURVE_COLD || mode == EV_CURVE_WARM) {
+        has_temp = 1; temp_c = mode == EV_CURVE_COLD ? EV_TEMP_COLD_C : EV_TEMP_WARM_C;
+        step = 0.1;                         /* a forced curve is taken at once, then never moves */
+    }
+    if (temp_c != temp_c) has_temp = 0;     /* nan */
+    if (cs->valid) {
+        if (!has_temp) return 0;
+        double moved = temp_c - cs->temp_c;
+        if (cs->has_temp && moved < step && moved > -step) return 0;
+    }
+    ev_curve_for_temp(has_temp, temp_c, ln, dc_max_w, cs->w);
+    cs->valid = 1; cs->has_temp = has_temp ? 1 : 0; cs->temp_c = has_temp ? temp_c : 0;
+    return 1;
+}
+
+uint32_t ev_axis_update(ev_curve_state_t *cs, uint32_t max_wh) {
+    if (cs && cs->axis_wh >= max_wh && cs->axis_wh - max_wh <= 2u * EV_AXIS_STEP_WH) return cs->axis_wh;
+    uint32_t over = max_wh % EV_AXIS_STEP_WH, up = over ? EV_AXIS_STEP_WH - over : 0;
+    uint32_t axis = max_wh > UINT32_MAX - up ? max_wh : max_wh + up;
+    if (cs) cs->axis_wh = axis;
+    return axis;
 }
 
 /* energy_w_per_h shape from the E-GMP reference (77.4 kWh), normalised to 1.0 at the end */
