@@ -11,7 +11,7 @@
  *                                     evroute stops sending when the file goes stale
  *  - /mnt/ota/modkit/Logs/evdata.log  every callback with all fields (first 20 per callback, then
  *                                     every 50th), for working out the unit codes on the car;
- *                                     rotates to evdata.log.1 at 400 KB
+ *                                     rotates to evdata.log.1 at 600 KB
  *  - /mnt/ota/modkit/Logs/evcharge.log  measured DC charging power, see EvChargeRecorder and
  *                                     EvChargeLog
  *  - /tmp/evcharge                    copy of evcharge.log for evroute, ending in Z1
@@ -54,7 +54,7 @@ public final class EvDataFeed implements InvocationHandler, ServiceTrackerCustom
     private static final String CONF = "/mnt/app/eso/bin/apps/cluster/evroute.conf";
     private static final String OUT = "/tmp/evdata";
     private static final String LOG = "/mnt/ota/modkit/Logs/evdata.log";
-    private static final long LOG_MAX = 400000L;
+    private static final long LOG_MAX = 600000L;
     private static final String CHARGE_LOG = "/mnt/ota/modkit/Logs/evcharge.log";
     private static final String CHARGE_COPY = "/tmp/evcharge";
 

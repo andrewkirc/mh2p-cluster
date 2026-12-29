@@ -57,7 +57,7 @@ Apple Maps gets the charge power at 0, 10 .. 100 % state of charge. `evroute.so`
 - `C1,<session>,<step 0..19>,<avg W>,<seconds>,<temp °C|NA>,<max Wh>,<avg A|NA>,<unix time>` in `evcharge.log`: one step (step k is 5k to 5k+5 %). The last step of a charge is written if no more than 1 point is missing: the car stops at "80 %" with about 79 % by energy.
 - `E1,<session>,<unix time>` in `evcharge.log`: that charge ended.
 - The HMI does all its writes to the unit's flash (`evdata.log`, `evcharge.log`) on one low-priority background thread, so the car's callbacks do not wait for it. If it falls behind, lines are dropped and the count is logged.
-- `evcharge.log` never grows above 64 KB and `evdata.log` never above twice its limit. If it cannot be trimmed, nothing more is stored.
+- `evcharge.log` never grows above 64 KB and `evdata.log` never above 1.2 MB (two files of 600 KB). If it cannot be trimmed, nothing more is stored.
 
 **Reset.** Delete `/mnt/ota/modkit/Logs/evcharge.log` and, if they are there, `evcharge.log.old` and `.tmp` on the unit, then restart the MMI: the copy in RAM is renewed at start. Deleting the copy on the card does not do this. Without a shell, uninstall EvRoute (`uninstall.txt`; the history is copied to `Logs` on the card first), or set `charge_learn=0`. Each card insert overwrites `evroute.conf`, but the history is in `Logs` and stays.
 
