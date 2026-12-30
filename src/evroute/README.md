@@ -24,7 +24,7 @@ The `dio_manager` wrapper preloads `evroute.so` last, after `altscreen.so` and `
 
 ## Charging curve by temperature
 
-Apple Maps gets the charge power at 0, 10 .. 100 % state of charge. `evroute.so` builds that curve from the outside temperature and, later, from the car's own DC charges. Not yet run in a car. Nobody has confirmed yet that Apple Maps uses this curve in this car.
+Apple Maps gets the charge power at 0, 10 .. 100 % state of charge. `evroute.so` builds that curve from the outside temperature and, later, from the car's own DC charges. The curve by temperature runs in one car (2019 US e-tron 55, P2711, since 2026-12-29). Learning has not been tried in a car yet, because there has been no DC charge since. Nobody has confirmed yet that Apple Maps uses this curve.
 
 **Starting curves** (kW), for the e-tron 55. Other cars need their own (they are in `evroute_core.c`); `dc_max_w` only caps them.
 
@@ -38,7 +38,7 @@ Apple Maps gets the charge power at 0, 10 .. 100 % state of charge. `evroute.so`
 - **Assumed:** the rest of the cold curve is a guess. The warm curve is based on Audi's 150 kW claim and the owner's summer charging speeds. The mid curve is the mean of the two.
 - Between 0, 10 and 20 °C the power is interpolated. Below 0 and above 20 °C the cold or warm curve holds. Without a temperature the cold curve is used: rather too slow than too fast.
 - The curve is held. It is picked again after a new `0xA100` (new CarPlay connection), when a temperature arrives for the first time, when it has moved by 3 °C (about 5 °F), or when it has been gone for 10 minutes.
-- Outside temperature comes from the car through `DSICarKombi` (`outside_temp.value` / `.state` in `/tmp/evdata`). This is not yet confirmed on MH2p. If nothing arrives, the cold curve is used.
+- Outside temperature comes from the car through `DSICarKombi` (`outside_temp.value` / `.state` in `/tmp/evdata`). Confirmed on one MH2p car (2019 US e-tron 55, P2711), where it matches the dash. If nothing arrives, the cold curve is used.
 - `charge_curve=cold` or `warm` in `evroute.conf` acts as if it were 0 or 20 °C outside. The default is `auto`.
 
 **Learning.** The HMI writes one line to `/mnt/ota/modkit/Logs/evcharge.log` for each 5 % step of a DC charge. AC charges are not recorded. Charging is recorded only while the MMI is on. `evroute.so` does not read that file from the flash. It reads `/tmp/evcharge`, a copy in RAM that `EvDataFeed` keeps, after each new `0xA100`. The copy ends in `Z1`; until a complete one is there, the starting curve (or what was learned before) is used.
