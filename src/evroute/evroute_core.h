@@ -176,7 +176,7 @@ uint32_t ev_smooth_max(ev_smooth_t *sm, uint32_t raw_max_wh, uint32_t current_wh
 #define EV_TEMP_COLD_C      0.0    /* 32 F */
 #define EV_TEMP_MID_C      10.0    /* 50 F */
 #define EV_TEMP_WARM_C     20.0    /* 68 F */
-#define EV_TEMP_REPICK_C    8.0    /* a held curve changes only after the temperature moved this much */
+#define EV_TEMP_REPICK_C    3.0    /* 5.4 F: a held curve changes only after the temperature moved this much */
 #define EV_TEMP_COLD_MAX_C  5.0    /* borders between the ranges a charge is counted in */
 #define EV_TEMP_MID_MAX_C  15.0
 #define EV_RANGE_COLD       0      /* sessions below 5 C (41 F) */

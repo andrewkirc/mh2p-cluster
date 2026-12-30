@@ -37,7 +37,7 @@ Apple Maps gets the charge power at 0, 10 .. 100 % state of charge. `evroute.so`
 - **Measured:** cold from 55 to 90 % comes from one real DC charge at about 32 °F, which took 33 min (the old fixed 150 kW curve predicted 14 min).
 - **Assumed:** the rest of the cold curve is a guess. The warm curve is based on Audi's 150 kW claim and the owner's summer charging speeds. The mid curve is the mean of the two.
 - Between 0, 10 and 20 °C the power is interpolated. Below 0 and above 20 °C the cold or warm curve holds. Without a temperature the cold curve is used: rather too slow than too fast.
-- The curve is held. It is picked again after a new `0xA100` (new CarPlay connection), when a temperature arrives for the first time, when it has moved by 8 °C, or when it has been gone for 10 minutes.
+- The curve is held. It is picked again after a new `0xA100` (new CarPlay connection), when a temperature arrives for the first time, when it has moved by 3 °C (about 5 °F), or when it has been gone for 10 minutes.
 - Outside temperature comes from the car through `DSICarKombi` (`outside_temp.value` / `.state` in `/tmp/evdata`). This is not yet confirmed on MH2p. If nothing arrives, the cold curve is used.
 - `charge_curve=cold` or `warm` in `evroute.conf` acts as if it were 0 or 20 °C outside. The default is `auto`.
 

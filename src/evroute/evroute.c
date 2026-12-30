@@ -229,7 +229,7 @@ static int load_learned(void) {
     return 1;
 }
 
-/* Holds the charging curve, picking it again after a new 0xA100, a large temperature change or a
+/* Holds the charging curve, picking it again after a new 0xA100, a temperature change or a
  * charge record that came late. dt_s = seconds since the last call. */
 static void update_curve(const ev_live_t *lv, double dt_s) {
     int picked = 0;

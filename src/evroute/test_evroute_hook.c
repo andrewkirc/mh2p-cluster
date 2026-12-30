@@ -242,7 +242,7 @@ static void test_copy(char *big, size_t cap) {
     /* a warm curve moves with the late record too, and only at its own temperature */
     remove("evcharge"); memset(&g_learned, 0, sizeof g_learned);
     evdata("20.0"); connect(); CHECK(status() == 1 && curve_is(WARM));
-    evdata("15.0"); copy(big, n, "Z1\n"); CHECK(status() == 1 && curve_is(WARM) && g_curve.temp_c == 20);
+    evdata("17.5"); copy(big, n, "Z1\n"); CHECK(status() == 1 && curve_is(WARM) && g_curve.temp_c == 20);
 }
 
 int main(void) {
@@ -264,12 +264,12 @@ int main(void) {
     evdata(0); CHECK(status() == 0);
     remove("evdata"); connect(); CHECK(status() == 0);
 
-    /* by temperature, held until it has moved by 8 degrees */
+    /* by temperature, held until it has moved by 3 degrees */
     evdata(0);      CHECK(status() == 1 && curve_is(COLD));
     evdata("0.5");  CHECK(status() == 1 && curve_is("61000,62250,62250,62250,62250,62250,71025,65175,44675,30150,15875"));
     evdata("0.0");  connect(); CHECK(status() == 1 && curve_is(COLD));
     CHECK(strstr(json, "[0,7700,15400,") != 0);            /* axis: 76.2 kWh rounded up to 77 */
-    evdata("7.5");  CHECK(status() == 1 && curve_is(COLD));
+    evdata("2.5");  CHECK(status() == 1 && curve_is(COLD));
     evdata(0);      CHECK(status() == 1 && curve_is(COLD));
     evdata("20.0"); CHECK(status() == 1 && curve_is(WARM));
 

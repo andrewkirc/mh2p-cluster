@@ -562,9 +562,9 @@ static void test_curve_update(void) {
     CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 0, 0, 150000, 10) == 1);     /* it arrives: at once */
     CHECK(cs.has_temp && cs.temp_c == 0 && same(cs.w, COLD));
     CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 0, 0, 0, 150000, 10) == 0 && same(cs.w, COLD));   /* goes away */
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 7.9, 0, 150000, 10) == 0 && same(cs.w, COLD) && cs.temp_c == 0);
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, -7.9, 0, 150000, 10) == 0);
-    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 8, 0, 150000, 10) == 1 && cs.temp_c == 8 && !same(cs.w, COLD));
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 2.9, 0, 150000, 10) == 0 && same(cs.w, COLD) && cs.temp_c == 0);
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, -2.9, 0, 150000, 10) == 0);
+    CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 3, 0, 150000, 10) == 1 && cs.temp_c == 3 && !same(cs.w, COLD));
     CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 0.1, 0, 150000, 10) == 0);   /* counted from the last pick */
     CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 0, 0, 150000, 10) == 1 && same(cs.w, COLD));
     /* new connection: again, also with the same temperature */
@@ -572,6 +572,17 @@ static void test_curve_update(void) {
     CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, 3, 0, 150000, 10) == 1 && cs.temp_c == 3);
     cs.valid = 0;
     CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 0, 3, 0, 150000, 10) == 1 && !cs.has_temp && same(cs.w, COLD));
+
+    /* out of a heated garage, 16 C down to 0 C: it follows, always less than one step behind */
+    memset(&cs, 0, sizeof cs);
+    int picks = 0;
+    for (double t = 16; t >= 0; t -= 0.5) {
+        picks += ev_curve_update(&cs, EV_CURVE_AUTO, 1, t, 0, 150000, 10);
+        CHECK(cs.temp_c - t < EV_TEMP_REPICK_C);
+    }
+    CHECK(picks == 6 && cs.temp_c == 1);
+    /* a reading that wavers does not make it pick again and again */
+    for (int i = 0; i < 50; i++) CHECK(ev_curve_update(&cs, EV_CURVE_AUTO, 1, i % 2 ? 3.5 : -1.5, 0, 150000, 10) == 0);
 
     /* forced: the temperature outside does not matter */
     memset(&cs, 0, sizeof cs);
