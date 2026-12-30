@@ -977,7 +977,28 @@ install_file() {
     else
         note "add $dst"
     fi
-    cp -p "$src" "$dst" || { print -u2 "ERROR: copy failed: $src -> $dst"; return 3; }
+    # Copy next to DST, compare, rename: DST is the old file or the new one,
+    # never half written (power loss, full partition), and a program or library
+    # in use keeps its old content. cp -p: mode, owner and time are SRC's, the
+    # time is what files_identical compares. The HMI loads every *.jar and *.zip
+    # in its jars folder, so the work name must not end in one of these.
+    rm -f "$dst.new" 2>/dev/null
+    if ! cp -p "$src" "$dst.new"; then
+        rm -f "$dst.new" 2>/dev/null
+        print -u2 "ERROR: copy failed: $src -> $dst (is /mnt/app full?); $dst is unchanged"
+        return 3
+    fi
+    files_same "$src" "$dst.new"
+    if [[ $? -eq 1 ]]; then
+        rm -f "$dst.new" 2>/dev/null
+        print -u2 "ERROR: copy failed: $src -> $dst (the copy is not the same); $dst is unchanged"
+        return 3
+    fi
+    if ! mv -f "$dst.new" "$dst"; then
+        rm -f "$dst.new" 2>/dev/null
+        print -u2 "ERROR: copy failed: $src -> $dst (could not rename $dst.new); $dst is unchanged"
+        return 3
+    fi
     print "install:           $dst"
 }
 

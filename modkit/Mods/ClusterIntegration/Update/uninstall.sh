@@ -273,6 +273,7 @@ restore_wrapped_binary() {
 
 backup_and_remove() {
     f="$1"
+    rm -f "$f.new" 2>/dev/null    # left by an install that was interrupted
     if [[ ! -f "$f" ]]; then
         print "skip absent:       $f"
         return 0
